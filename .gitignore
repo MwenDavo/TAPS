@@ -1,0 +1,6 @@
+.idea/
+.venv/
+.ruff_cache/
+__pycache__/
+*.pyc
+road_camera_videos/*.mp4
