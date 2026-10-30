@@ -1,0 +1,505 @@
+import time
+import cv2
+import numpy as np
+import queue
+from ultralytics import YOLO
+
+# COCO Class IDs for vehicles, pedestrians, and stopping infrastructure
+TARGET_CLASSES = {
+    0: "person",
+    1: "bicycle",
+    2: "car",
+    3: "motorcycle",
+    5: "bus",
+    7: "truck",
+    9: "traffic light",
+    11: "stop sign"
+}
+
+# Sub-group for collision proximity checks (vehicles & pedestrians)
+COLLISION_HAZARD_CLASSES = {0, 1, 2, 3, 5, 7}
+INFRASTRUCTURE_CLASSES = {9, 11}
+
+# Approximate real-world dimensions (in meters) for hybrid monocular distance estimation
+REAL_HEIGHTS = {
+    0: 1.70,   # person
+    1: 1.10,   # bicycle
+    2: 1.50,   # car
+    3: 1.20,   # motorcycle
+    5: 3.20,   # bus
+    7: 3.00,   # truck
+    9: 1.00,   # traffic light
+    11: 0.75   # stop sign
+}
+
+REAL_WIDTHS = {
+    0: 0.50,   # person
+    1: 0.60,   # bicycle
+    2: 1.80,   # car
+    3: 0.80,   # motorcycle
+    5: 2.55,   # bus
+    7: 2.50,   # truck
+    9: 0.35,   # traffic light
+    11: 0.75   # stop sign
+}
+
+# Distinct UI colors (BGR) for detected classes
+CLASS_COLORS = {
+    0: (255, 178, 50),   # person
+    1: (255, 215, 0),    # bicycle
+    2: (0, 255, 127),    # car
+    3: (0, 215, 255),    # motorcycle
+    5: (255, 105, 180),  # bus
+    7: (238, 130, 238),  # truck
+    9: (0, 255, 255),    # traffic light
+    11: (50, 100, 255)   # stop sign
+}
+
+
+def get_ego_lane_polygon(frame_w, frame_h):
+    """
+    Returns a perspective trapezoid representing the ego driving lane.
+    Narrower near the horizon (top) and wider near the vehicle hood (bottom).
+    """
+    top_y = int(frame_h * 0.42)
+    bottom_y = int(frame_h * 0.96)
+    top_left_x = int(frame_w * 0.40)
+    top_right_x = int(frame_w * 0.60)
+    bottom_left_x = int(frame_w * 0.12)
+    bottom_right_x = int(frame_w * 0.88)
+
+    return np.array([
+        [bottom_left_x, bottom_y],
+        [top_left_x, top_y],
+        [top_right_x, top_y],
+        [bottom_right_x, bottom_y]
+    ], dtype=np.int32)
+
+
+def is_point_in_polygon(point, polygon):
+    """Checks if a 2D point (x, y) lies inside the given polygon."""
+    return cv2.pointPolygonTest(polygon, (float(point[0]), float(point[1])), False) >= 0
+
+
+def estimate_hybrid_distance(cls_id, x1, y1, x2, y2, frame_w, frame_h, focal_length):
+    """
+    Estimates object distance (in meters) using a hybrid height + width pinhole model.
+    If the bounding box is clipped at the bottom or top border of the frame (occlusion),
+    height-based distance overestimates, so width-based distance is weighted more heavily.
+    """
+    box_w = max(1, x2 - x1)
+    box_h = max(1, y2 - y1)
+
+    real_h = REAL_HEIGHTS.get(cls_id, 1.50)
+    real_w = REAL_WIDTHS.get(cls_id, 1.80)
+
+    dist_from_h = (focal_length * real_h) / box_h
+    dist_from_w = (focal_length * real_w) / box_w
+
+    # Check if the object's bottom or top is clipped by the camera frame
+    vertically_clipped = (y2 >= int(frame_h * 0.96)) or (y1 <= int(frame_h * 0.03))
+    if vertically_clipped:
+        return min(dist_from_h, dist_from_w)
+
+    # Blend height and width estimates (height is less sensitive to vehicle yaw angle)
+    return 0.65 * dist_from_h + 0.35 * dist_from_w
+
+
+def classify_traffic_light_color(frame, x1, y1, x2, y2):
+    """
+    Analyzes the HSV color space of a traffic light bounding box to detect Red, Yellow, or Green state.
+    """
+    roi = frame[max(0, y1):max(1, y2), max(0, x1):max(1, x2)]
+    if roi.size == 0 or roi.shape[0] < 6 or roi.shape[1] < 4:
+        return None
+
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    red_mask1 = cv2.inRange(hsv, (0, 120, 150), (10, 255, 255))
+    red_mask2 = cv2.inRange(hsv, (165, 120, 150), (180, 255, 255))
+    red_pixels = cv2.countNonZero(red_mask1 | red_mask2)
+
+    yellow_mask = cv2.inRange(hsv, (15, 120, 150), (35, 255, 255))
+    yellow_pixels = cv2.countNonZero(yellow_mask)
+
+    green_mask = cv2.inRange(hsv, (40, 100, 140), (95, 255, 255))
+    green_pixels = cv2.countNonZero(green_mask)
+
+    max_pixels = max(red_pixels, yellow_pixels, green_pixels)
+    min_threshold = max(3, int(roi.shape[0] * roi.shape[1] * 0.03))
+    if max_pixels < min_threshold:
+        return None
+
+    if max_pixels == red_pixels:
+        return "RED"
+    elif max_pixels == yellow_pixels:
+        return "YLW"
+    return "GRN"
+
+
+def run_road_monitor(output_queue, shared_state, video_source="road_camera_videos/test_video.mp4"):
+    """Worker function for Road Monitoring with ByteTrack, Hybrid Distance, TTC, and Cut-In Prediction."""
+    model = YOLO("yolo11n.pt")
+    capture = cv2.VideoCapture(video_source)
+
+    filter_class_ids = list(TARGET_CLASSES.keys())
+
+    # Track history per track_id:
+    # {track_id: {"dist": float, "speed": float, "cx": float, "cy": float, "vx": float, "vy": float, "closing_frames": int, "time": float}}
+    track_history = {}
+    EMA_ALPHA_DIST = 0.35
+    EMA_ALPHA_SPEED = 0.30
+    EMA_ALPHA_VEL = 0.35
+    PREDICTION_HORIZON_S = 1.0  # Look-ahead time in seconds for lateral cut-in / pedestrian crossing
+
+    # Host vehicle ego-motion detection state
+    prev_road_gray = None
+    smoothed_ego_flow = 0.0
+
+    prev_frame_time = time.perf_counter()
+    fps = 0.0
+
+    while shared_state.get("running", True):
+        ret, frame = capture.read()
+
+        if not ret:
+            capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            track_history.clear()
+            prev_road_gray = None
+            smoothed_ego_flow = 0.0
+            ret, frame = capture.read()
+            if not ret:
+                time.sleep(0.05)
+                continue
+
+        now = time.perf_counter()
+        dt = max(1e-3, now - prev_frame_time)
+        prev_frame_time = now
+        fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else (1.0 / dt)
+
+        frame_h, frame_w, _ = frame.shape
+        frame_area = frame_w * frame_h
+        focal_length = frame_w * 0.8
+
+        # -------------------------------------------------------------
+        # 1. Host Vehicle Ego-Motion Estimation (Visual Odometry)
+        # -------------------------------------------------------------
+        # Sample road asphalt texture passing under hood corners to detect if ego car is moving
+        roi_y1 = int(frame_h * 0.85)
+        roi_y2 = int(frame_h * 0.98)
+        roi_x1 = int(frame_w * 0.05)
+        roi_x2 = int(frame_w * 0.25)
+        road_patch = frame[roi_y1:roi_y2, roi_x1:roi_x2]
+        road_gray_small = cv2.resize(cv2.cvtColor(road_patch, cv2.COLOR_BGR2GRAY), (100, 60))
+
+        if prev_road_gray is not None:
+            flow = cv2.calcOpticalFlowFarneback(prev_road_gray, road_gray_small, None, 0.5, 2, 9, 2, 5, 1.1, 0)
+            flow_mag = float(np.mean(np.hypot(flow[..., 0], flow[..., 1])))
+            smoothed_ego_flow = 0.7 * smoothed_ego_flow + 0.3 * flow_mag
+        else:
+            smoothed_ego_flow = 0.0
+        prev_road_gray = road_gray_small
+
+        ego_is_moving = smoothed_ego_flow > 0.6
+
+        # Dynamic sensitivity boost if Driver Monitor reports inattention (Sensor Fusion)
+        driver_tel = shared_state.get("driver_telemetry", {})
+        driver_inattentive = (
+            driver_tel.get("is_distracted", False)
+            or driver_tel.get("is_drowsy", False)
+            or driver_tel.get("face_missing", False)
+        )
+        ttc_threshold = 3.5 if driver_inattentive else 2.5
+        collision_dist_threshold = 35.0 if driver_inattentive else 26.0
+
+        # Build and draw perspective ego-lane trapezoid
+        lane_poly = get_ego_lane_polygon(frame_w, frame_h)
+        overlay = frame.copy()
+        lane_color = (0, 100, 240) if driver_inattentive else (0, 180, 80)
+        cv2.fillPoly(overlay, [lane_poly], lane_color)
+        cv2.addWeighted(overlay, 0.12, frame, 0.88, 0, frame)
+        cv2.polylines(frame, [lane_poly], isClosed=True, color=(0, 200, 100), thickness=2)
+
+        # Run persistent multi-object tracking (ByteTrack)
+        results = model.track(
+            frame,
+            classes=filter_class_ids,
+            persist=True,
+            tracker="bytetrack.yaml",
+            stream=True,
+            verbose=False
+        )
+
+        active_ids = set()
+        collision_warning = False
+        cut_in_warning = None
+        stop_infra_warning = None
+        has_lead_in_lane = False
+        closest_distance = float('inf')
+        closest_ttc = float('inf')
+
+        lane_center_x = (lane_poly[0][0] + lane_poly[3][0]) / 2.0
+
+        for r in results:
+            if r.boxes:
+                for box in r.boxes:
+                    cls_id = int(box.cls[0])
+                    conf = float(box.conf[0])
+                    if cls_id not in TARGET_CLASSES:
+                        continue
+
+                    track_id = int(box.id[0]) if box.id is not None else None
+                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    box_w = max(1, x2 - x1)
+                    box_h = max(1, y2 - y1)
+                    box_area = box_w * box_h
+
+                    # Hybrid width + height monocular distance estimate (occlusion-resilient)
+                    raw_distance_m = estimate_hybrid_distance(
+                        cls_id, x1, y1, x2, y2, frame_w, frame_h, focal_length
+                    )
+
+                    bottom_cx = (x1 + x2) / 2.0
+                    bottom_cy = float(y2)
+
+                    # Temporal smoothing (EMA), Time-To-Collision (TTC), and 2D Lateral Velocity
+                    ttc = None
+                    closing_speed = 0.0
+                    closing_frames = 0
+                    vx, vy = 0.0, 0.0
+
+                    if track_id is not None:
+                        active_ids.add(track_id)
+                        if track_id in track_history:
+                            prev = track_history[track_id]
+                            track_dt = max(1e-3, now - prev["time"])
+                            distance_m = (
+                                EMA_ALPHA_DIST * raw_distance_m
+                                + (1.0 - EMA_ALPHA_DIST) * prev["dist"]
+                            )
+                            d_diff = prev["dist"] - distance_m
+                            inst_speed = d_diff / track_dt
+                            closing_speed = (
+                                EMA_ALPHA_SPEED * inst_speed
+                                + (1.0 - EMA_ALPHA_SPEED) * prev["speed"]
+                            )
+
+                            # Count consecutive frames of sustained approach (filters out 1-frame YOLO box jitter)
+                            prev_cf = prev.get("closing_frames", 0)
+                            if d_diff > 0.03:
+                                closing_frames = min(20, prev_cf + 1)
+                            elif d_diff < -0.04:
+                                closing_frames = max(0, prev_cf - 2)
+                            else:
+                                closing_frames = max(0, prev_cf - 1)
+
+                            # Calculate TTC only if closing is genuine (> 1.2 m/s) and sustained (>= 3 frames)
+                            if closing_speed > 1.2 and closing_frames >= 3:
+                                ttc = distance_m / closing_speed
+
+                            inst_vx = (bottom_cx - prev["cx"]) / track_dt
+                            inst_vy = (bottom_cy - prev["cy"]) / track_dt
+                            vx = EMA_ALPHA_VEL * inst_vx + (1.0 - EMA_ALPHA_VEL) * prev["vx"]
+                            vy = EMA_ALPHA_VEL * inst_vy + (1.0 - EMA_ALPHA_VEL) * prev["vy"]
+                        else:
+                            distance_m = raw_distance_m
+
+                        track_history[track_id] = {
+                            "dist": distance_m,
+                            "speed": closing_speed,
+                            "closing_frames": closing_frames,
+                            "cx": bottom_cx,
+                            "cy": bottom_cy,
+                            "vx": vx,
+                            "vy": vy,
+                            "time": now
+                        }
+                    else:
+                        distance_m = raw_distance_m
+
+                    # Track closest in-path or near-path object
+                    if distance_m < closest_distance:
+                        closest_distance = distance_m
+                    if ttc is not None and ttc < closest_ttc:
+                        closest_ttc = ttc
+
+                    # Current & Predicted Path Trajectory (1.0s look-ahead)
+                    in_path = is_point_in_polygon((bottom_cx, bottom_cy), lane_poly)
+                    pred_cx = bottom_cx + vx * PREDICTION_HORIZON_S
+                    pred_cy = bottom_cy + vy * PREDICTION_HORIZON_S
+
+                    # Cut-in verification: target must be actively moving laterally TOWARDS ego lane center
+                    moving_towards_center = abs(pred_cx - lane_center_x) < abs(bottom_cx - lane_center_x)
+                    will_enter_path = (
+                        not in_path
+                        and cls_id in COLLISION_HAZARD_CLASSES
+                        and abs(vx) > 35.0  # Significant lateral motion (pixels/sec)
+                        and moving_towards_center
+                        and (ego_is_moving or abs(vx) > 55.0)  # Filter stationary cars when ego is stopped
+                        and is_point_in_polygon((pred_cx, pred_cy), lane_poly)
+                        and distance_m < 18.0
+                    )
+
+                    depth_ratio = box_area / frame_area
+
+                    # Evaluate Stopping Infrastructure (Traffic Light / Stop Sign)
+                    extra_tag = ""
+                    if cls_id == 9:
+                        tl_state = classify_traffic_light_color(frame, x1, y1, x2, y2)
+                        if tl_state:
+                            extra_tag = f" [{tl_state}]"
+                            if tl_state == "RED" and distance_m < 30.0:
+                                stop_infra_warning = f"RED LIGHT AHEAD ({distance_m:.1f}m)"
+                    elif cls_id == 11 and distance_m < 25.0:
+                        stop_infra_warning = f"STOP SIGN AHEAD ({distance_m:.1f}m)"
+
+                    # -------------------------------------------------------------
+                    # Robust ADAS Forward Collision Warning (FCW) Evaluation:
+                    # -------------------------------------------------------------
+                    # 1. Forward Collision Warning requires actual approach motion:
+                    #    - Target in path
+                    #    - Host in motion (or target rapidly rushing in reverse towards us)
+                    #    - Genuine closing rate (speed > 1.4 m/s) and sustained approach (closing_frames >= 3)
+                    #    - TTC below critical threshold
+                    is_ttc_hazard = (
+                        ttc is not None
+                        and ttc < ttc_threshold
+                        and distance_m < collision_dist_threshold
+                        and closing_speed > 1.4
+                        and closing_frames >= 3
+                        and (ego_is_moving or closing_speed > 2.5)
+                    )
+
+                    # 2. Creep / Bumper Contact Warning:
+                    #    - Triggered ONLY when ego car is actively moving AND bumper is < 2.5m
+                    is_creep_hazard = ego_is_moving and (distance_m < 2.5 or (depth_ratio > 0.15 and closing_speed > 0.5))
+
+                    is_collision_hazard = (
+                        cls_id in COLLISION_HAZARD_CLASSES
+                        and in_path
+                        and (is_ttc_hazard or is_creep_hazard)
+                    )
+
+                    if in_path and cls_id in COLLISION_HAZARD_CLASSES:
+                        has_lead_in_lane = True
+
+                    # Select bounding box styling and label tags
+                    if is_collision_hazard:
+                        collision_warning = True
+                        box_color = (0, 0, 255)  # Red for immediate collision risk
+                        thickness = 3
+                        status_tag = " [COLLISION HAZARD]"
+                    elif will_enter_path:
+                        cut_in_warning = f"CUT-IN: {TARGET_CLASSES[cls_id].upper()} ({distance_m:.1f}m)"
+                        box_color = (0, 69, 255)  # Deep Orange-Red for cut-in
+                        thickness = 3
+                        status_tag = " [CUT-IN]"
+                        # Draw predicted trajectory arrow into ego lane
+                        cv2.arrowedLine(
+                            frame,
+                            (int(bottom_cx), int(bottom_cy)),
+                            (int(np.clip(pred_cx, 0, frame_w - 1)), int(np.clip(pred_cy, 0, frame_h - 1))),
+                            (0, 0, 255),
+                            2,
+                            tipLength=0.25
+                        )
+                    elif in_path and cls_id in COLLISION_HAZARD_CLASSES:
+                        if not ego_is_moving:
+                            box_color = (0, 215, 255)  # Cyan/Amber for stopped lead car in front
+                            status_tag = " [STOPPED]"
+                        else:
+                            box_color = (0, 165, 255)  # Orange for normal following vehicle in lane
+                            status_tag = " [IN LANE]"
+                        thickness = 2
+                    else:
+                        box_color = CLASS_COLORS.get(cls_id, (0, 255, 0))
+                        status_tag = ""
+                        thickness = 2
+
+                    # Draw bounding box
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, thickness)
+
+                    # Build label with ID, class, confidence, distance, TTC, and status tag
+                    id_prefix = f"#{track_id} " if track_id is not None else ""
+                    ttc_suffix = f" | TTC:{ttc:.1f}s" if (ttc is not None and ttc < 5.0 and (in_path or will_enter_path)) else ""
+                    label = f"{id_prefix}{TARGET_CLASSES[cls_id]}{extra_tag} {conf:.2f} | {distance_m:.1f}m{ttc_suffix}{status_tag}"
+
+                    font_scale = 0.5
+                    font_thickness = 1
+                    (label_w, label_h), baseline = cv2.getTextSize(
+                        label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thickness
+                    )
+
+                    label_y1 = max(0, y1 - label_h - 8)
+                    cv2.rectangle(
+                        frame,
+                        (x1, label_y1),
+                        (x1 + label_w + 6, label_y1 + label_h + baseline + 4),
+                        box_color,
+                        cv2.FILLED
+                    )
+
+                    text_color = (255, 255, 255) if (is_collision_hazard or will_enter_path) else (0, 0, 0)
+                    cv2.putText(
+                        frame,
+                        label,
+                        (x1 + 3, label_y1 + label_h + 3),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        font_scale,
+                        text_color,
+                        font_thickness
+                    )
+
+        # Prune stale tracks older than 2 seconds
+        stale_ids = [tid for tid, data in track_history.items() if tid not in active_ids and (now - data["time"]) > 2.0]
+        for tid in stale_ids:
+            del track_history[tid]
+
+        # HUD Telemetry & Warnings Overlay on Road Frame
+        motion_str = "MOVING" if ego_is_moving else "STOPPED"
+        cv2.putText(frame, f"Road FPS: {fps:.1f} | Ego: {motion_str} | Tracked: {len(active_ids)}", (20, 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 0), 2)
+
+        if collision_warning:
+            cv2.putText(frame, "BRAKE! COLLISION RISK!", (50, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.3, (0, 0, 255), 4)
+        elif cut_in_warning:
+            cv2.putText(frame, cut_in_warning, (50, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 69, 255), 3)
+        elif stop_infra_warning:
+            cv2.putText(frame, stop_infra_warning, (50, 85),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 165, 255), 3)
+
+        # Update shared road telemetry for dashboard compositor & threat fusion
+        if collision_warning:
+            road_status_str = "COLLISION RISK"
+        elif cut_in_warning:
+            road_status_str = "CUT-IN DETECTED"
+        elif stop_infra_warning:
+            road_status_str = "INFRASTRUCTURE STOP"
+        elif has_lead_in_lane:
+            if not ego_is_moving:
+                road_status_str = f"STOPPED IN TRAFFIC ({closest_distance:.1f}m)" if closest_distance != float('inf') else "STOPPED IN TRAFFIC"
+            else:
+                road_status_str = f"FOLLOWING LEAD ({closest_distance:.1f}m)" if closest_distance != float('inf') else "FOLLOWING LEAD"
+        else:
+            road_status_str = "LANE CLEAR"
+
+        shared_state["road_telemetry"] = {
+            "status": road_status_str,
+            "collision_warning": collision_warning,
+            "cut_in_warning": cut_in_warning,
+            "stop_infra_warning": stop_infra_warning,
+            "tracked_count": len(active_ids),
+            "closest_distance": float(closest_distance) if closest_distance != float('inf') else None,
+            "closest_ttc": float(closest_ttc) if closest_ttc != float('inf') else None,
+            "ego_is_moving": ego_is_moving,
+            "driver_inattentive_boost": driver_inattentive,
+            "fps": float(fps)
+        }
+
+        try:
+            output_queue.put(frame, block=False)
+        except queue.Full:
+            pass
+
+    capture.release()
