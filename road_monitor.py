@@ -137,11 +137,52 @@ def classify_traffic_light_color(frame, x1, y1, x2, y2):
     return "GRN"
 
 
+
+def get_best_model_and_device():
+    """
+    Selects the optimal model format and hardware accelerator:
+    1. NVIDIA CUDA GPU (e.g. RTX 4070 Ti) via PyTorch/CUDA
+    2. Intel Iris Xe GPU / Arc via OpenVINO
+    3. Universal ONNX or PyTorch fallback on optimized CPU
+    """
+    # 1. NVIDIA CUDA Acceleration (Desktop / Laptop with NVIDIA dGPU)
+    try:
+        import torch
+        if torch.cuda.is_available():
+            if os.path.exists("yolo11n.engine"):
+                return YOLO("yolo11n.engine"), 0, "yolo11n.engine (TensorRT)"
+            if os.path.exists("yolo11n.pt"):
+                return YOLO("yolo11n.pt"), 0, f"yolo11n.pt (CUDA: {torch.cuda.get_device_name(0)})"
+    except Exception:
+        pass
+
+    # 2. Intel Iris Xe GPU / Arc Acceleration via OpenVINO
+    if os.path.exists("yolo11n_openvino_model"):
+        try:
+            import openvino as ov
+            core = ov.Core()
+            dev = "GPU" if "GPU" in core.available_devices else "CPU"
+            return YOLO("yolo11n_openvino_model", task="detect"), dev, f"yolo11n_openvino_model (OpenVINO {dev})"
+        except Exception:
+            return YOLO("yolo11n_openvino_model", task="detect"), "CPU", "yolo11n_openvino_model (OpenVINO CPU)"
+
+    # 3. Universal ONNX Runtime Acceleration
+    if os.path.exists("yolo11n.onnx"):
+        return YOLO("yolo11n.onnx"), "cpu", "yolo11n.onnx (ONNXRuntime CPU)"
+
+    # 4. Standard Fallback
+    return YOLO("yolo11n.pt"), "cpu", "yolo11n.pt (PyTorch CPU)"
+
+
 def run_road_monitor(output_queue, shared_state, video_source="road_camera_videos/test_video.mp4"):
     """Worker function for Road Monitoring with ByteTrack, Hybrid Distance, TTC, and Cut-In Prediction."""
-    model_path = "yolo11n.onnx" if os.path.exists("yolo11n.onnx") else "yolo11n.pt"
-    model = YOLO(model_path)
+    model, target_device, model_desc = get_best_model_and_device()
+    print(f"\n[Road Monitor] Initialized: {model_desc}")
+
     capture = cv2.VideoCapture(video_source)
+    if isinstance(video_source, str) and (not capture.isOpened() or not capture.grab()):
+        capture.release()
+        capture = cv2.VideoCapture(video_source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_NONE])
 
     filter_class_ids = list(TARGET_CLASSES.keys())
 
@@ -228,7 +269,8 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
             persist=True,
             tracker="bytetrack.yaml",
             stream=True,
-            verbose=False
+            verbose=False,
+            device=target_device
         )
 
         active_ids = set()
