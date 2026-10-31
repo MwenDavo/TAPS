@@ -189,34 +189,47 @@ def evaluate_threat_fusion(driver_tel, road_tel):
     )
 
 
+# Persistent preallocated buffers for zero-allocation dashboard rendering
+_fit_buffers = {}
+_placeholder_cache = {}
+_main_canvas_buf = None
+
+
 def fit_frame(frame, target_w, target_h):
     """
     Fits an image into (target_w, target_h) preserving original aspect ratio
-    and centers it on a dark canvas without stretching.
+    and centers it on a dark canvas without stretching, writing directly into a preallocated buffer.
     """
+    key = (target_w, target_h)
+    if key not in _fit_buffers:
+        _fit_buffers[key] = np.zeros((target_h, target_w, 3), dtype=np.uint8)
+    buf = _fit_buffers[key]
+    buf[:] = (18, 16, 16)
+
     if frame is None or frame.size == 0:
-        return np.zeros((target_h, target_w, 3), dtype=np.uint8)
+        return buf
 
     h, w = frame.shape[:2]
     if w == target_w and h == target_h:
-        return frame.copy()
+        buf[:] = frame
+        return buf
 
     scale = min(target_w / w, target_h / h)
     nw = max(1, int(w * scale))
     nh = max(1, int(h * scale))
 
-    resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
-    canvas = np.zeros((target_h, target_w, 3), dtype=np.uint8)
-    canvas[:] = (18, 16, 16)
-
     pad_x = (target_w - nw) // 2
     pad_y = (target_h - nh) // 2
-    canvas[pad_y:pad_y + nh, pad_x:pad_x + nw] = resized
-    return canvas
+    cv2.resize(frame, (nw, nh), dst=buf[pad_y:pad_y + nh, pad_x:pad_x + nw], interpolation=cv2.INTER_LINEAR)
+    return buf
 
 
 def make_placeholder_frame(width, height, title, subtitle):
-    """Generates an aesthetic standby placeholder panel for an initializing camera."""
+    """Generates and caches an aesthetic standby placeholder panel for an initializing camera."""
+    key = (width, height, title)
+    if key in _placeholder_cache:
+        return _placeholder_cache[key]
+
     panel = np.zeros((height, width, 3), dtype=np.uint8)
     panel[:] = (26, 22, 20)
 
@@ -235,6 +248,7 @@ def make_placeholder_frame(width, height, title, subtitle):
                 cv2.FONT_HERSHEY_DUPLEX, 0.75, (0, 215, 255), 2)
     cv2.putText(panel, subtitle, (max(20, width // 2 - 180), center_y + 20),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (170, 170, 170), 1)
+    _placeholder_cache[key] = panel
     return panel
 
 
@@ -257,7 +271,10 @@ def render_dashboard(
       1 = Split Screen Balanced (Road 50% + Driver 50%)
       2 = Picture-in-Picture (Road Full + Driver Inset)
     """
-    canvas = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+    global _main_canvas_buf
+    if _main_canvas_buf is None or _main_canvas_buf.shape != (canvas_h, canvas_w, 3):
+        _main_canvas_buf = np.zeros((canvas_h, canvas_w, 3), dtype=np.uint8)
+    canvas = _main_canvas_buf
     canvas[:] = (20, 18, 18)
 
     # 1. Threat Fusion Assessment

@@ -506,9 +506,14 @@ def run_driver_monitor(output_queue, shared_state, camera_id=0):
                 "fps": float(fps)
             }
 
-            # Send frame to UI
+            # Downscale driver frame for IPC transmission if above 640x480
+            if frame_w > 640:
+                tx_frame = cv2.resize(frame, (640, 480), interpolation=cv2.INTER_LINEAR)
+            else:
+                tx_frame = frame
+
             try:
-                output_queue.put(frame, block=False)
+                output_queue.put(tx_frame, block=False)
             except queue.Full:
                 pass
 

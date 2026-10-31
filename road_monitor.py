@@ -56,6 +56,14 @@ CLASS_COLORS = {
     11: (50, 100, 255)   # stop sign
 }
 
+# Fixed grid of 20 sample tracking points on the asphalt patch for lightweight Lucas-Kanade visual odometry
+EGO_GRID_POINTS = np.array([
+    [[float(x), float(y)]]
+    for x in np.linspace(15, 85, 5)
+    for y in np.linspace(10, 50, 4)
+], dtype=np.float32)
+
+
 
 def get_ego_lane_polygon(frame_w, frame_h):
     """
@@ -243,9 +251,18 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
         road_gray_small = cv2.resize(cv2.cvtColor(road_patch, cv2.COLOR_BGR2GRAY), (100, 60))
 
         if prev_road_gray is not None:
-            flow = cv2.calcOpticalFlowFarneback(prev_road_gray, road_gray_small, None, 0.5, 2, 9, 2, 5, 1.1, 0)
-            flow_mag = float(np.mean(np.hypot(flow[..., 0], flow[..., 1])))
-            smoothed_ego_flow = 0.7 * smoothed_ego_flow + 0.3 * flow_mag
+            next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
+                prev_road_gray, road_gray_small, EGO_GRID_POINTS, None,
+                winSize=(15, 15), maxLevel=2,
+                criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03)
+            )
+            good_next = next_pts[status == 1]
+            good_orig = EGO_GRID_POINTS[status == 1]
+            if len(good_next) >= 4:
+                flow_mag = float(np.mean(np.hypot(good_next[:, 0] - good_orig[:, 0], good_next[:, 1] - good_orig[:, 1])))
+                smoothed_ego_flow = 0.7 * smoothed_ego_flow + 0.3 * flow_mag
+            else:
+                smoothed_ego_flow = 0.7 * smoothed_ego_flow
         else:
             smoothed_ego_flow = 0.0
         prev_road_gray = road_gray_small
@@ -262,12 +279,18 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
         ttc_threshold = 3.5 if driver_inattentive else 2.5
         collision_dist_threshold = 35.0 if driver_inattentive else 26.0
 
-        # Build and draw perspective ego-lane trapezoid
+        # Build and draw perspective ego-lane trapezoid (ROI-bounded alpha blending)
         lane_poly = get_ego_lane_polygon(frame_w, frame_h)
-        overlay = frame.copy()
+        rx, ry, rw, rh = cv2.boundingRect(lane_poly)
+        rx1, ry1 = max(0, rx), max(0, ry)
+        rx2, ry2 = min(frame_w, rx + rw), min(frame_h, ry + rh)
+
+        roi = frame[ry1:ry2, rx1:rx2]
+        roi_overlay = roi.copy()
+        lane_poly_roi = lane_poly - np.array([rx1, ry1])
         lane_color = (0, 100, 240) if driver_inattentive else (0, 180, 80)
-        cv2.fillPoly(overlay, [lane_poly], lane_color)
-        cv2.addWeighted(overlay, 0.12, frame, 0.88, 0, frame)
+        cv2.fillPoly(roi_overlay, [lane_poly_roi], lane_color)
+        cv2.addWeighted(roi_overlay, 0.12, roi, 0.88, 0, roi)
         cv2.polylines(frame, [lane_poly], isClosed=True, color=(0, 200, 100), thickness=2)
 
         # Run persistent multi-object tracking (ByteTrack)
@@ -549,8 +572,14 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
             "fps": float(fps)
         }
 
+        # Downscale frame for IPC transmission if above 720p (saves 60-75% IPC memory bandwidth)
+        if frame_w > 1280:
+            tx_frame = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR)
+        else:
+            tx_frame = frame
+
         try:
-            output_queue.put(frame, block=False)
+            output_queue.put(tx_frame, block=False)
         except queue.Full:
             pass
 
