@@ -161,10 +161,12 @@ def get_best_model_and_device():
         try:
             import openvino as ov
             core = ov.Core()
-            dev = "GPU" if "GPU" in core.available_devices else "CPU"
-            return YOLO("yolo11n_openvino_model", task="detect"), dev, f"yolo11n_openvino_model (OpenVINO {dev})"
+            if "GPU" in core.available_devices:
+                return YOLO("yolo11n_openvino_model", task="detect"), "intel:gpu", "yolo11n_openvino_model (Intel Iris Xe GPU)"
+            else:
+                return YOLO("yolo11n_openvino_model", task="detect"), "intel:cpu", "yolo11n_openvino_model (OpenVINO CPU)"
         except Exception:
-            return YOLO("yolo11n_openvino_model", task="detect"), "CPU", "yolo11n_openvino_model (OpenVINO CPU)"
+            return YOLO("yolo11n_openvino_model", task="detect"), "intel:cpu", "yolo11n_openvino_model (OpenVINO CPU)"
 
     # 3. Universal ONNX Runtime Acceleration
     if os.path.exists("yolo11n.onnx"):
