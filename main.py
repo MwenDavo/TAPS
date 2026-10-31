@@ -1,165 +1,128 @@
-import math
+import time
+import queue
 import cv2
-import mediapipe as mp
-import numpy as np
-from mediapipe.tasks import python
-from mediapipe.tasks.python import vision
+import multiprocessing as mp
 
-
-def calculate_distance(p1, p2):
-    """Calculates the distance between two points in 2D space."""
-    return math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-
-
-def get_ear(eye_indices, landmarks, width, height):
-    """
-    Calculates the Eye Aspect Ratio (EAR).
-    eye_indices must be a list of 6 landmark indices outlining the eye.
-    """
-    # Convert normalized landmarks to actual pixel coordinates
-    pts = [(landmarks[i].x * width, landmarks[i].y * height) for i in eye_indices]
-
-    # EAR formula: ( |p1-p5| + |p2-p4| ) / ( 2 * |p0-p3| )
-    # Points 1,5 and 2,4 are the vertical eye heights. Point 0,3 is the horizontal width.
-    v1 = calculate_distance(pts[1], pts[5])
-    v2 = calculate_distance(pts[2], pts[4])
-    h = calculate_distance(pts[0], pts[3])
-
-    # Avoid division by zero just in case
-    if h == 0:
-        return 0.0
-
-    return (v1 + v2) / (2.0 * h)
-
-
-def get_head_pose(landmarks, frame_w, frame_h):
-    """
-    Estimates the head pose (Pitch, Yaw, Roll) using 2D-to-3D point mapping.
-    """
-    # 1. Define 6 specific 2D image points from the MediaPipe landmarks
-    # Nose tip (1), Chin (152), Left eye corner (33), Right eye corner (263), Left mouth (61), Right mouth (291)
-    image_points = np.array([
-        (landmarks[1].x * frame_w, landmarks[1].y * frame_h),  # Nose tip
-        (landmarks[152].x * frame_w, landmarks[152].y * frame_h),  # Chin
-        (landmarks[33].x * frame_w, landmarks[33].y * frame_h),  # Left eye outer corner
-        (landmarks[263].x * frame_w, landmarks[263].y * frame_h),  # Right eye outer corner
-        (landmarks[61].x * frame_w, landmarks[61].y * frame_h),  # Left mouth corner
-        (landmarks[291].x * frame_w, landmarks[291].y * frame_h)  # Right mouth corner
-    ], dtype="double")
-
-    # 2. Define corresponding generic 3D model points
-    model_points = np.array([
-        (0.0, 0.0, 0.0),  # Nose tip
-        (0.0, -330.0, -65.0),  # Chin
-        (-225.0, 170.0, -135.0),  # Left eye outer corner
-        (225.0, 170.0, -135.0),  # Right eye outer corner
-        (-150.0, -150.0, -125.0),  # Left mouth corner
-        (150.0, -150.0, -125.0)  # Right mouth corner
-    ])
-
-    # 3. Create a pseudo-camera matrix (focal length estimated as frame width)
-    focal_length = frame_w
-    center = (frame_w / 2, frame_h / 2)
-    camera_matrix = np.array([
-        [focal_length, 0, center[0]],
-        [0, focal_length, center[1]],
-        [0, 0, 1]
-    ], dtype="double")
-    dist_coeffs = np.zeros((4, 1))
-
-    # 4. Solve PnP to get rotation vectors
-    success, rotation_vector, translation_vector = cv2.solvePnP(
-        model_points, image_points, camera_matrix, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
-    )
-
-    # 5. Convert rotation vector to Euler angles (degrees)
-    rmat, _ = cv2.Rodrigues(rotation_vector)
-    angles, _, _, _, _, _ = cv2.RQDecomp3x3(rmat)
-
-    pitch = angles[0]
-    yaw = angles[1]
-    roll = angles[2]
-
-    return pitch, yaw, roll
+from driver_monitor import run_driver_monitor
+from road_monitor import run_road_monitor
+from dashboard import render_dashboard
 
 
 def main():
-    base_options = python.BaseOptions(model_asset_path='tasks/face_landmarker.task')
+    # Use multiprocessing Queues to pass frames between separate processes
+    driver_queue = mp.Queue(maxsize=1)
+    road_queue = mp.Queue(maxsize=1)
 
-    options = vision.FaceLandmarkerOptions(
-        base_options=base_options,
-        num_faces=1,
-        min_face_detection_confidence=0.5,
-        min_face_presence_confidence=0.5
-    )
+    # Use a Manager dictionary so state and telemetry are shared across memory spaces
+    manager = mp.Manager()
+    shared_state = manager.dict()
+    shared_state["running"] = True
+    shared_state["draw_mode"] = 0
+    shared_state["recalibrate"] = False
+    shared_state["driver_telemetry"] = {}
+    shared_state["road_telemetry"] = {}
 
-    with vision.FaceLandmarker.create_from_options(options=options) as landmarker:
-        capture = cv2.VideoCapture(0)
+    # Define the video file to use for testing the road monitor
+    road_video_path = "road_camera_videos/test_video_2.mp4"
 
-        cv2.namedWindow("Driver View", cv2.WINDOW_NORMAL)
-        cv2.resizeWindow("Driver View", 1280, 960)
-        draw_mode = 0
-        while True:
-            frame_available, frame = capture.read()
-            if not frame_available:
-                break
+    # Spawn independent Python worker processes (bypassing the GIL)
+    p1 = mp.Process(target=run_driver_monitor, args=(driver_queue, shared_state, 0), daemon=True)
+    p2 = mp.Process(target=run_road_monitor, args=(road_queue, shared_state, road_video_path), daemon=True)
 
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-            detection_result = landmarker.detect(mp_image)
+    p1.start()
+    p2.start()
 
-            if detection_result.face_landmarks:
-                face_landmarks = detection_result.face_landmarks[0]
-                RIGHT_EYE = [33, 160, 158, 133, 153, 144]
-                LEFT_EYE = [362, 385, 387, 263, 373, 380]
-                frame_h, frame_w, _ = frame.shape
+    # Unified Master ADAS Window
+    WINDOW_NAME = "TAPS - ADAS Unified Safety Dashboard"
+    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_NAME, 1600, 900)
 
-                # EAR Calculation
-                right_ear = get_ear(RIGHT_EYE, face_landmarks, frame_w, frame_h)
-                left_ear = get_ear(LEFT_EYE, face_landmarks, frame_w, frame_h)
-                ear = (right_ear + left_ear) / 2.0
+    print("=" * 72)
+    print("  TAPS: Traffic Accident Prevention System (Dual-Camera ADAS Fusion)")
+    print("=" * 72)
+    print("  Controls:")
+    print("    [Q] Quit Application")
+    print("    [V] Toggle Layout (Split 62/38 -> Split 50/50 -> PiP Inset)")
+    print("    [C] Recalibrate Driver Neutral Baseline")
+    print("    [P] Cycle Facial Mesh Rendering Mode")
+    print("    [M] Toggle Audio Alerts (Mute / Unmute)")
+    print("=" * 72)
 
-                cv2.putText(frame, f"EAR: {ear:.2f}", (30, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 0), 2)
+    last_driver_frame = None
+    last_road_frame = None
+    view_mode = 0
+    audio_enabled = True
 
-                """
-                if ear < 0.20:
-                    cv2.putText(frame, "DROWSY WARNING!", (30, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
-                """
+    prev_loop_time = time.perf_counter()
+    ui_fps = 0.0
 
-                # Head Direction Calculation
-                pitch, yaw, roll = get_head_pose(face_landmarks, frame_w, frame_h)
+    # Main UI Dashboard Compositor Loop
+    while True:
+        loop_start = time.perf_counter()
+        dt = max(1e-3, loop_start - prev_loop_time)
+        prev_loop_time = loop_start
+        ui_fps = 0.9 * ui_fps + 0.1 * (1.0 / dt) if ui_fps > 0 else (1.0 / dt)
 
-                cv2.putText(frame, f"Pitch: {pitch:.0f} deg", (30, 80), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 0), 2)
-                cv2.putText(frame, f"Yaw: {yaw:.0f} deg", (30, 120), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 0), 2)
-                cv2.putText(frame, f"Roll: {roll:.0f} deg", (30, 160), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 0), 2)
+        # Drain queues to always fetch the freshest frame (minimal latency)
+        try:
+            while True:
+                last_driver_frame = driver_queue.get_nowait()
+        except queue.Empty:
+            pass
 
-                """
-                if abs(yaw) > 25:
-                    cv2.putText(frame, "DISTRACTED: LOOKING AWAY!", (30, 150), cv2.FONT_HERSHEY_SIMPLEX, 1.2,(0, 165, 255), 3)
-                """
+        try:
+            while True:
+                last_road_frame = road_queue.get_nowait()
+        except queue.Empty:
+            pass
 
-                if draw_mode == 0:
-                    for landmark in face_landmarks:
-                        x = int(landmark.x * frame_w)
-                        y = int(landmark.y * frame_h)
-                        cv2.circle(frame, (x, y), 2, (0, 255, 0), -1)
-                elif draw_mode == 1:
-                    for index in RIGHT_EYE + LEFT_EYE:
-                        x = int(face_landmarks[index].x * frame_w)
-                        y = int(face_landmarks[index].y * frame_h)
-                        cv2.circle(frame, (x, y), 2, (0, 255, 0), -1)
+        # Safely read shared telemetry dictionaries
+        driver_tel = shared_state.get("driver_telemetry", {})
+        road_tel = shared_state.get("road_telemetry", {})
 
-                cv2.imshow("Driver View", frame)
+        # Render unified combined dashboard
+        dashboard_canvas = render_dashboard(
+            road_frame=last_road_frame,
+            driver_frame=last_driver_frame,
+            driver_tel=driver_tel,
+            road_tel=road_tel,
+            view_mode=view_mode,
+            audio_enabled=audio_enabled,
+            ui_fps=ui_fps,
+            canvas_w=1600,
+            canvas_h=900
+        )
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
-                break
-            elif key == ord('p'):
-                draw_mode = (draw_mode + 1) % 3
+        cv2.imshow(WINDOW_NAME, dashboard_canvas)
 
-    capture.release()
+        # Handle keyboard interactions
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('q'):
+            print("Shutting down TAPS ADAS...")
+            shared_state["running"] = False
+            break
+        elif key == ord('v'):
+            view_mode = (view_mode + 1) % 3
+            mode_names = ["Split Screen 62/38", "Split Screen Balanced 50/50", "Picture-in-Picture"]
+            print(f"Switched layout to: {mode_names[view_mode]}")
+        elif key == ord('p'):
+            shared_state["draw_mode"] = (shared_state.get("draw_mode", 0) + 1) % 3
+            print(f"Landmark draw mode: {shared_state['draw_mode']}")
+        elif key == ord('c'):
+            print("Recalibrating driver baseline (look forward)...")
+            shared_state["recalibrate"] = True
+        elif key == ord('m'):
+            audio_enabled = not audio_enabled
+            state_str = "ENABLED" if audio_enabled else "MUTED"
+            print(f"Audio alerts: {state_str}")
+
+    # Graceful shutdown
+    p1.join(timeout=2)
+    p2.join(timeout=2)
     cv2.destroyAllWindows()
 
 
 if __name__ == '__main__':
+    # Required for Windows multiprocessing
+    mp.freeze_support()
     main()
