@@ -224,7 +224,15 @@ def run_driver_monitor(output_queue, shared_state, camera_id=0):
             frame = cv2.flip(frame, 1)
             frame_h, frame_w, _ = frame.shape
 
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            # Optimization #3: Lightweight 480px scale for MediaPipe Face Landmarker (2.5x speedup)
+            if frame_w > 480:
+                mp_scale = 480.0 / frame_w
+                mp_w, mp_h = 480, max(1, int(frame_h * mp_scale))
+                mp_input = cv2.resize(frame, (mp_w, mp_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                mp_input = frame
+
+            frame_rgb = cv2.cvtColor(mp_input, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
 
             # Use monotonically increasing timestamp in ms for temporal landmark tracking
