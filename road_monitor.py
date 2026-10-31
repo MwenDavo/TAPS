@@ -200,10 +200,16 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
     prev_road_gray = None
     smoothed_ego_flow = 0.0
 
+    # Framerate limiter: match native video FPS for real-time playback
+    raw_fps = capture.get(cv2.CAP_PROP_FPS)
+    target_fps = raw_fps if (raw_fps and 1.0 <= raw_fps <= 120.0) else 30.0
+    frame_interval = 1.0 / target_fps
+
     prev_frame_time = time.perf_counter()
     fps = 0.0
 
     while shared_state.get("running", True):
+        loop_start = time.perf_counter()
         ret, frame = capture.read()
 
         if not ret:
@@ -547,5 +553,11 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
             output_queue.put(frame, block=False)
         except queue.Full:
             pass
+
+        # Framerate limiter: sleep remaining time to match native video FPS
+        elapsed = time.perf_counter() - loop_start
+        sleep_time = frame_interval - elapsed
+        if sleep_time > 0:
+            time.sleep(sleep_time)
 
     capture.release()

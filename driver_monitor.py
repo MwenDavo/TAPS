@@ -183,11 +183,22 @@ def run_driver_monitor(output_queue, shared_state, camera_id=0):
     with vision.FaceLandmarker.create_from_options(options=options) as landmarker:
         capture = cv2.VideoCapture(camera_id)
 
+        # Framerate limiter: match native video FPS (fallback to 30 FPS for webcams)
+        raw_fps = capture.get(cv2.CAP_PROP_FPS)
+        target_fps = raw_fps if (raw_fps and 1.0 <= raw_fps <= 120.0) else 30.0
+        frame_interval = 1.0 / target_fps
+
         while shared_state.get("running", True):
+            loop_start = time.perf_counter()
             frame_available, frame = capture.read()
             if not frame_available:
+                if isinstance(camera_id, str):
+                    capture.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    time.sleep(0.01)
+                    continue
                 time.sleep(0.02)
                 continue
+
 
             now = time.perf_counter()
             dt = max(1e-3, now - prev_frame_time)
@@ -500,5 +511,11 @@ def run_driver_monitor(output_queue, shared_state, camera_id=0):
                 output_queue.put(frame, block=False)
             except queue.Full:
                 pass
+
+            # Framerate limiter: sleep remaining time to match native video FPS
+            elapsed = time.perf_counter() - loop_start
+            sleep_time = frame_interval - elapsed
+            if sleep_time > 0:
+                time.sleep(sleep_time)
 
         capture.release()
