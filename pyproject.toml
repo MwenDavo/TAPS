@@ -3,7 +3,14 @@ name = "taps"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
+    "huggingface-hub>=2.1.1",
+    "lap>=0.5.13",
     "mediapipe>=1.0.0",
     "numpy>=2.5.2",
+    "onnx>=1.23.2",
+    "onnxruntime>=1.31.1",
+    "onnxslim>=0.1.98",
     "opencv-python>=5.0.0.93",
+    "ultralytics>=8.4.174",
+    "yt-dlp>=2026.8.19",
 ]

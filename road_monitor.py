@@ -1,3 +1,4 @@
+import os
 import time
 import cv2
 import numpy as np
@@ -138,7 +139,8 @@ def classify_traffic_light_color(frame, x1, y1, x2, y2):
 
 def run_road_monitor(output_queue, shared_state, video_source="road_camera_videos/test_video.mp4"):
     """Worker function for Road Monitoring with ByteTrack, Hybrid Distance, TTC, and Cut-In Prediction."""
-    model = YOLO("yolo11n.pt")
+    model_path = "yolo11n.onnx" if os.path.exists("yolo11n.onnx") else "yolo11n.pt"
+    model = YOLO(model_path)
     capture = cv2.VideoCapture(video_source)
 
     filter_class_ids = list(TARGET_CLASSES.keys())
