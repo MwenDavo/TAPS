@@ -14,18 +14,26 @@ except ImportError:
 _last_audio_alert_time = 0.0
 
 
-def trigger_critical_audio_alert():
-    """Triggers an urgent non-blocking dual-tone audio chime on Windows."""
+def trigger_audio_alert(severity=3):
+    """
+    Triggers a non-blocking audio chime on Windows according to threat severity:
+      - severity 3 (CRITICAL): Urgent rapid dual-tone chime (every 1.8s)
+      - severity 2 (WARNING): Wake-up / hazard single-tone chime (every 2.8s)
+    """
     global _last_audio_alert_time
     now = time.time()
-    if not HAS_WINSOUND or (now - _last_audio_alert_time) < 2.0:
+    cooldown = 1.8 if severity >= 3 else 2.8
+    if not HAS_WINSOUND or (now - _last_audio_alert_time) < cooldown:
         return
     _last_audio_alert_time = now
 
     def _beep():
         try:
-            winsound.Beep(2000, 160)
-            winsound.Beep(2400, 220)
+            if severity >= 3:
+                winsound.Beep(2000, 160)
+                winsound.Beep(2500, 220)
+            else:
+                winsound.Beep(1650, 200)
         except Exception:
             pass
 
@@ -82,7 +90,7 @@ def evaluate_threat_fusion(driver_tel, road_tel):
             f"WARNING: COLLISION HAZARD{dist_str}",
             (0, 69, 255),
             f"COLLISION WARNING: VEHICLE IN PATH{dist_str} - BRAKE IMMEDIATELY",
-            False
+            True
         )
 
     if cut_in_warn:
@@ -100,7 +108,7 @@ def evaluate_threat_fusion(driver_tel, road_tel):
             f"WARNING: {stop_infra_warn} & DRIVER DISTRACTED",
             (0, 80, 255),
             f"INFRASTRUCTURE HAZARD: {stop_infra_warn} - DRIVER LOOK STRAIGHT!",
-            False
+            True
         )
 
     if is_drowsy:
@@ -110,7 +118,7 @@ def evaluate_threat_fusion(driver_tel, road_tel):
             f"FATIGUE WARNING: EYES CLOSED ({duration:.1f}s)",
             (0, 120, 255),
             "FATIGUE ALERT: PROLONGED EYE CLOSURE DETECTED - WAKE UP!",
-            False
+            True
         )
 
     if is_distracted:
@@ -281,7 +289,7 @@ def render_dashboard(
     level, badge_text, badge_color, banner_text, req_audio = evaluate_threat_fusion(driver_tel, road_tel)
 
     if req_audio and audio_enabled:
-        trigger_critical_audio_alert()
+        trigger_audio_alert(severity=level)
 
     # Flash effect for Critical level
     now_ts = time.time()
