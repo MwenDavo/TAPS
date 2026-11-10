@@ -14,26 +14,18 @@ except ImportError:
 _last_audio_alert_time = 0.0
 
 
-def trigger_audio_alert(severity=3):
-    """
-    Triggers a non-blocking audio chime on Windows according to threat severity:
-      - severity 3 (CRITICAL): Urgent rapid dual-tone chime (every 1.8s)
-      - severity 2 (WARNING): Wake-up / hazard single-tone chime (every 2.8s)
-    """
+def trigger_critical_audio_alert():
+    """Triggers an urgent non-blocking dual-tone audio chime on Windows."""
     global _last_audio_alert_time
     now = time.time()
-    cooldown = 1.8 if severity >= 3 else 2.8
-    if not HAS_WINSOUND or (now - _last_audio_alert_time) < cooldown:
+    if not HAS_WINSOUND or (now - _last_audio_alert_time) < 2.0:
         return
     _last_audio_alert_time = now
 
     def _beep():
         try:
-            if severity >= 3:
-                winsound.Beep(2000, 160)
-                winsound.Beep(2500, 220)
-            else:
-                winsound.Beep(1650, 200)
+            winsound.Beep(2000, 160)
+            winsound.Beep(2400, 220)
         except Exception:
             pass
 
@@ -49,7 +41,7 @@ def evaluate_threat_fusion(driver_tel, road_tel):
         badge_text (str): Concise threat label for header badge
         badge_color (tuple): BGR color tuple
         banner_text (str or None): Large overlay banner text for severe conditions
-        requires_audio (bool): Whether audio warning should trigger
+        requires_audio (bool): Whether audio warning should trigger (ONLY when road hazard + driver inattentive)
     """
     # Unpack Driver Telemetry
     driver_status = driver_tel.get("status", "SEARCHING")
@@ -70,7 +62,8 @@ def evaluate_threat_fusion(driver_tel, road_tel):
     closest_ttc = road_tel.get("closest_ttc")
     ego_is_moving = road_tel.get("ego_is_moving", True)
 
-    # LEVEL 3: CRITICAL EMERGENCY (Immediate collision/hazard & driver inattentive)
+    # LEVEL 3: CRITICAL EMERGENCY (Immediate collision/cut-in hazard & driver inattentive)
+    # Audio alert ONLY triggers when a road risk occurs AND the driver is not paying attention.
     if (collision_warn or cut_in_warn) and driver_inattentive:
         cause = "SLEEPING" if is_drowsy else ("MISSING" if face_missing else "DISTRACTED")
         hazard_desc = "COLLISION IMMINENT" if collision_warn else "CUT-IN / PEDESTRIAN RISK"
@@ -90,7 +83,7 @@ def evaluate_threat_fusion(driver_tel, road_tel):
             f"WARNING: COLLISION HAZARD{dist_str}",
             (0, 69, 255),
             f"COLLISION WARNING: VEHICLE IN PATH{dist_str} - BRAKE IMMEDIATELY",
-            True
+            False
         )
 
     if cut_in_warn:
@@ -108,7 +101,7 @@ def evaluate_threat_fusion(driver_tel, road_tel):
             f"WARNING: {stop_infra_warn} & DRIVER DISTRACTED",
             (0, 80, 255),
             f"INFRASTRUCTURE HAZARD: {stop_infra_warn} - DRIVER LOOK STRAIGHT!",
-            True
+            False
         )
 
     if is_drowsy:
@@ -118,7 +111,7 @@ def evaluate_threat_fusion(driver_tel, road_tel):
             f"FATIGUE WARNING: EYES CLOSED ({duration:.1f}s)",
             (0, 120, 255),
             "FATIGUE ALERT: PROLONGED EYE CLOSURE DETECTED - WAKE UP!",
-            True
+            False
         )
 
     if is_distracted:
@@ -289,7 +282,7 @@ def render_dashboard(
     level, badge_text, badge_color, banner_text, req_audio = evaluate_threat_fusion(driver_tel, road_tel)
 
     if req_audio and audio_enabled:
-        trigger_audio_alert(severity=level)
+        trigger_critical_audio_alert()
 
     # Flash effect for Critical level
     now_ts = time.time()
