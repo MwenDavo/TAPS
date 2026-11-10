@@ -56,22 +56,39 @@ def get_mar(landmarks, width, height):
 
 def get_gaze_ratio(eye_points, landmarks, frame_w, frame_h):
     """
-    Calculates both horizontal and vertical gaze ratios.
+    Calculates both horizontal and vertical gaze ratios using 2D vector projection
+    along the eye's anatomical axes, making gaze estimation invariant to head roll tilt.
     eye_points: [outer_corner, inner_corner, top_lid, bottom_lid, iris_center]
     Returns (horiz_ratio, vert_ratio) between 0.0 and 1.0.
     """
     outer_x = landmarks[eye_points[0]].x * frame_w
+    outer_y = landmarks[eye_points[0]].y * frame_h
     inner_x = landmarks[eye_points[1]].x * frame_w
+    inner_y = landmarks[eye_points[1]].y * frame_h
+    top_x = landmarks[eye_points[2]].x * frame_w
     top_y = landmarks[eye_points[2]].y * frame_h
+    bottom_x = landmarks[eye_points[3]].x * frame_w
     bottom_y = landmarks[eye_points[3]].y * frame_h
     iris_x = landmarks[eye_points[4]].x * frame_w
     iris_y = landmarks[eye_points[4]].y * frame_h
 
-    eye_width = abs(inner_x - outer_x)
-    eye_height = abs(bottom_y - top_y)
+    # Horizontal projection: project (outer -> iris) onto (outer -> inner)
+    hx, hy = inner_x - outer_x, inner_y - outer_y
+    h_len_sq = hx * hx + hy * hy
+    if h_len_sq >= 1.0:
+        horiz_ratio = ((iris_x - outer_x) * hx + (iris_y - outer_y) * hy) / h_len_sq
+        horiz_ratio = max(0.0, min(1.0, horiz_ratio))
+    else:
+        horiz_ratio = 0.5
 
-    horiz_ratio = abs(iris_x - outer_x) / eye_width if eye_width >= 1.0 else 0.5
-    vert_ratio = abs(iris_y - top_y) / eye_height if eye_height >= 1.0 else 0.5
+    # Vertical projection: project (top -> iris) onto (top -> bottom)
+    vx, vy = bottom_x - top_x, bottom_y - top_y
+    v_len_sq = vx * vx + vy * vy
+    if v_len_sq >= 1.0:
+        vert_ratio = ((iris_x - top_x) * vx + (iris_y - top_y) * vy) / v_len_sq
+        vert_ratio = max(0.0, min(1.0, vert_ratio))
+    else:
+        vert_ratio = 0.5
 
     return horiz_ratio, vert_ratio
 
