@@ -430,24 +430,27 @@ def run_driver_monitor(output_queue, shared_state, camera_id=0):
                         distracted_since = None
                         distracted_duration = 0.0
 
-                    # Warnings Overlay
-                    if closed_duration >= DROWSY_TIME_THRESHOLD_S:
-                        cv2.putText(frame, f"DROWSY WARNING! ({closed_duration:.1f}s)", (30, 140),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
-                    elif yawn_duration >= YAWN_TIME_THRESHOLD_S:
-                        cv2.putText(frame, f"FATIGUE: YAWNING DETECTED! ({yawn_duration:.1f}s)", (30, 140),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 140, 255), 3)
+                    # Warnings Overlay (only deploy active alerts when the host vehicle is moving)
+                    road_tel = shared_state.get("road_telemetry", {})
+                    ego_is_moving = road_tel.get("ego_is_moving", True)
+                    if ego_is_moving:
+                        if closed_duration >= DROWSY_TIME_THRESHOLD_S:
+                            cv2.putText(frame, f"DROWSY WARNING! ({closed_duration:.1f}s)", (30, 140),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 3)
+                        elif yawn_duration >= YAWN_TIME_THRESHOLD_S:
+                            cv2.putText(frame, f"FATIGUE: YAWNING DETECTED! ({yawn_duration:.1f}s)", (30, 140),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 140, 255), 3)
 
-                    if distracted_duration >= DISTRACTED_TIME_THRESHOLD_S:
-                        cv2.putText(
-                            frame,
-                            f"DISTRACTED: EYES OFF ROAD! ({distracted_duration:.1f}s)",
-                            (30, 180),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            1.0,
-                            (0, 165, 255),
-                            3
-                        )
+                        if distracted_duration >= DISTRACTED_TIME_THRESHOLD_S:
+                            cv2.putText(
+                                frame,
+                                f"DISTRACTED: EYES OFF ROAD! ({distracted_duration:.1f}s)",
+                                (30, 180),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                1.0,
+                                (0, 165, 255),
+                                3
+                            )
 
                 # Draw base landmarks
                 draw_mode = shared_state.get("draw_mode", 0)

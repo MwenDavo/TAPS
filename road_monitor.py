@@ -343,9 +343,9 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
 
         ego_is_moving = smoothed_ego_flow > 0.6
 
-        # Dynamic sensitivity boost if Driver Monitor reports inattention (Sensor Fusion)
+        # Dynamic sensitivity boost if Driver Monitor reports inattention while vehicle is moving (Sensor Fusion)
         driver_tel = shared_state.get("driver_telemetry", {})
-        driver_inattentive = (
+        driver_inattentive = ego_is_moving and (
             driver_tel.get("is_distracted", False)
             or driver_tel.get("is_drowsy", False)
             or driver_tel.get("face_missing", False)
@@ -506,22 +506,24 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
 
                         moving_towards_center = abs(pred_cx - lane_center_x) < abs(bottom_cx - lane_center_x)
                         instant_cut_in = (
-                            not in_path
+                            ego_is_moving
+                            and not in_path
                             and not is_oncoming_left
                             and cls_id in COLLISION_HAZARD_CLASSES
                             and abs(norm_vx) > 0.035
                             and moving_towards_center
-                            and (ego_is_moving or abs(norm_vx) > 0.055)
                             and is_point_in_polygon((pred_cx, pred_cy), lane_poly)
                             and distance_m < 18.0
                         )
 
-                        # Debounce cut-in state per track
-                        if instant_cut_in:
+                        # Debounce cut-in state per track (clear immediately if ego vehicle is stopped)
+                        if not ego_is_moving:
+                            cutin_frames = 0
+                        elif instant_cut_in:
                             cutin_frames = min(10, cutin_frames + 2)
                         else:
                             cutin_frames = max(0, cutin_frames - 1)
-                        will_enter_path = cutin_frames >= 4
+                        will_enter_path = ego_is_moving and (cutin_frames >= 4)
 
                         # Only track closest lead distance and TTC for hazard objects in or entering ego path
                         if cls_id in COLLISION_HAZARD_CLASSES and (in_path or will_enter_path):
@@ -537,34 +539,37 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                             tl_state = classify_traffic_light_color(frame, x1, y1, x2, y2)
                             if tl_state:
                                 extra_tag = f" [{tl_state}]"
-                                if tl_state == "RED" and distance_m < 30.0:
+                                if ego_is_moving and tl_state == "RED" and distance_m < 30.0:
                                     stop_infra_warning = f"RED LIGHT AHEAD ({distance_m:.1f}m)"
-                        elif cls_id == 11 and distance_m < 25.0:
+                        elif cls_id == 11 and ego_is_moving and distance_m < 25.0:
                             stop_infra_warning = f"STOP SIGN AHEAD ({distance_m:.1f}m)"
 
                         is_ttc_hazard = (
-                            ttc is not None
+                            ego_is_moving
+                            and ttc is not None
                             and ttc < ttc_threshold
                             and distance_m < collision_dist_threshold
                             and closing_speed > 1.8
                             and closing_frames >= 5
-                            and (ego_is_moving or closing_speed > 3.0)
                         )
 
                         is_creep_hazard = ego_is_moving and (distance_m < 2.8 or (depth_ratio > 0.18 and closing_speed > 0.8))
 
                         instant_collision_hazard = (
-                            cls_id in COLLISION_HAZARD_CLASSES
+                            ego_is_moving
+                            and cls_id in COLLISION_HAZARD_CLASSES
                             and in_path
                             and (is_ttc_hazard or is_creep_hazard)
                         )
 
-                        # Debounce collision hazard state per track to prevent flickers
-                        if instant_collision_hazard:
+                        # Debounce collision hazard state per track (clear immediately if ego vehicle is stopped)
+                        if not ego_is_moving:
+                            hazard_frames = 0
+                        elif instant_collision_hazard:
                             hazard_frames = min(12, hazard_frames + 2)
                         else:
                             hazard_frames = max(0, hazard_frames - 1)
-                        is_collision_hazard = hazard_frames >= 4 if track_id is not None else instant_collision_hazard
+                        is_collision_hazard = ego_is_moving and (hazard_frames >= 4 if track_id is not None else instant_collision_hazard)
 
                         if track_id is not None:
                             track_history[track_id] = {
@@ -608,7 +613,7 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                             thickness = 2
 
                         id_prefix = f"#{track_id} " if track_id is not None else ""
-                        ttc_suffix = f" | TTC:{ttc:.1f}s" if (ttc is not None and ttc < 5.0 and (in_path or will_enter_path)) else ""
+                        ttc_suffix = f" | TTC:{ttc:.1f}s" if (ego_is_moving and ttc is not None and ttc < 5.0 and (in_path or will_enter_path)) else ""
                         label = f"{id_prefix}{TARGET_CLASSES[cls_id]}{extra_tag} {conf:.2f} | {distance_m:.1f}m{ttc_suffix}{status_tag}"
 
                         new_visual_objects.append({
@@ -622,19 +627,25 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                             "vx": vx, "vy": vy
                         })
 
-            # Global alert hold (hysteresis) so HUD banners don't strobe rapidly
-            if raw_collision_detected:
-                collision_hold_frames = 8
+            # Global alert hold (hysteresis) — immediately clear if ego vehicle is stopped
+            if not ego_is_moving:
+                collision_hold_frames = 0
+                cut_in_hold_frames = 0
+                last_cut_in_msg = None
             else:
-                collision_hold_frames = max(0, collision_hold_frames - 1)
-            collision_warning = collision_hold_frames > 0
+                if raw_collision_detected:
+                    collision_hold_frames = 8
+                else:
+                    collision_hold_frames = max(0, collision_hold_frames - 1)
 
-            if raw_cut_in_msg is not None:
-                cut_in_hold_frames = 6
-                last_cut_in_msg = raw_cut_in_msg
-            else:
-                cut_in_hold_frames = max(0, cut_in_hold_frames - 1)
-            cut_in_warning = last_cut_in_msg if cut_in_hold_frames > 0 else None
+                if raw_cut_in_msg is not None:
+                    cut_in_hold_frames = 6
+                    last_cut_in_msg = raw_cut_in_msg
+                else:
+                    cut_in_hold_frames = max(0, cut_in_hold_frames - 1)
+
+            collision_warning = ego_is_moving and (collision_hold_frames > 0)
+            cut_in_warning = last_cut_in_msg if (ego_is_moving and cut_in_hold_frames > 0) else None
 
             # Cache state for intermediate prediction frames (when on CPU fallback)
             cached_visual_objects = new_visual_objects

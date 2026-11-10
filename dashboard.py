@@ -62,6 +62,26 @@ def evaluate_threat_fusion(driver_tel, road_tel):
     closest_ttc = road_tel.get("closest_ttc")
     ego_is_moving = road_tel.get("ego_is_moving", True)
 
+    # If the host vehicle is completely stopped (e.g. at a traffic light or in traffic),
+    # suppress all collision, cut-in, and driver distraction/fatigue alerts.
+    if not ego_is_moving:
+        if not is_calibrated:
+            return (
+                1,
+                "SYSTEM INITIALIZING: CALIBRATING DRIVER BASELINE",
+                (0, 215, 255),
+                None,
+                False
+            )
+        lead_str = f" (LEAD AT {closest_dist:.1f}m)" if (closest_dist is not None and closest_dist < 25.0) else ""
+        return (
+            0,
+            f"VEHICLE STOPPED{lead_str} - SAFE STANDBY",
+            (40, 175, 40),
+            None,
+            False
+        )
+
     # LEVEL 3: CRITICAL EMERGENCY (Immediate collision/cut-in hazard & driver inattentive)
     # Audio alert ONLY triggers when a road risk occurs AND the driver is not paying attention.
     if (collision_warn or cut_in_warn) and driver_inattentive:
@@ -163,22 +183,13 @@ def evaluate_threat_fusion(driver_tel, road_tel):
         )
 
     if closest_dist is not None and closest_dist < 15.0:
-        if not ego_is_moving:
-            return (
-                0,
-                f"STOPPED IN TRAFFIC (LEAD AT {closest_dist:.1f}m) | DRIVER ATTENTIVE",
-                (40, 175, 40),
-                None,
-                False
-            )
-        else:
-            return (
-                1,
-                f"FOLLOWING TRAFFIC ({closest_dist:.1f}m)",
-                (0, 220, 240),
-                None,
-                False
-            )
+        return (
+            1,
+            f"FOLLOWING TRAFFIC ({closest_dist:.1f}m)",
+            (0, 220, 240),
+            None,
+            False
+        )
 
     # LEVEL 0: NORMAL
     return (
@@ -344,11 +355,12 @@ def render_dashboard(
     else:
         driver_img = driver_frame
 
-    # Compute panel border colors based on subsystem status
-    road_hazard_active = road_tel.get("collision_warning", False) or (road_tel.get("cut_in_warning") is not None)
+    # Compute panel border colors based on subsystem status (only highlight red when vehicle is moving)
+    ego_is_moving = road_tel.get("ego_is_moving", True)
+    road_hazard_active = ego_is_moving and (road_tel.get("collision_warning", False) or (road_tel.get("cut_in_warning") is not None))
     road_border_color = (0, 0, 230) if road_hazard_active else (0, 180, 80)
 
-    driver_alert_active = driver_tel.get("is_drowsy", False) or driver_tel.get("is_distracted", False) or driver_tel.get("face_missing", False)
+    driver_alert_active = ego_is_moving and (driver_tel.get("is_drowsy", False) or driver_tel.get("is_distracted", False) or driver_tel.get("face_missing", False))
     driver_border_color = (0, 0, 230) if driver_alert_active else (0, 180, 80)
 
     # --- VIEW MODE 0: Split Screen Road-Dominant (62% Road / 38% Driver) ---
