@@ -328,9 +328,9 @@ def render_dashboard(
     sound_str = "ON" if audio_enabled else "MUTE"
     
     cv2.putText(canvas, f"Layout [V]: {mode_str} | Audio [M]: {sound_str}",
-                (canvas_w - 380, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 210, 210), 1)
-    cv2.putText(canvas, f"Keys: [Q] Quit | [C] Calib | [P] Mesh | UI FPS: {ui_fps:.1f}",
-                (canvas_w - 380, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (160, 160, 160), 1)
+                (canvas_w - 410, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (210, 210, 210), 1)
+    cv2.putText(canvas, f"[Q] Quit | [N] Video | [C] Calib | [P] Mesh | FPS: {ui_fps:.0f}",
+                (canvas_w - 410, 56), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 160, 160), 1)
 
     # -------------------------------------------------------------
     # 3. Main Cameras Panel Area (y: 80 to 825)

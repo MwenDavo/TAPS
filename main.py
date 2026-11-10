@@ -1,3 +1,6 @@
+import argparse
+import glob
+import os
 import time
 import queue
 import cv2
@@ -8,7 +11,35 @@ from road_monitor import run_road_monitor
 from dashboard import render_dashboard
 
 
+def parse_args():
+    parser = argparse.ArgumentParser(description="TAPS: Traffic Accident Prevention System (Dual-Camera ADAS)")
+    parser.add_argument(
+        "--road-video",
+        type=str,
+        default="road_camera_videos/test_video_2.mp4",
+        help="Path or camera index for the forward road perception stream"
+    )
+    parser.add_argument(
+        "--driver-cam",
+        type=str,
+        default="0",
+        help="Webcam device index (e.g. 0) or video file path for the in-cabin driver monitor"
+    )
+    return parser.parse_args()
+
+
 def main():
+    args = parse_args()
+    driver_source = int(args.driver_cam) if args.driver_cam.isdigit() else args.driver_cam
+    road_video_path = int(args.road_video) if args.road_video.isdigit() else args.road_video
+
+    # Discover available test videos in road_camera_videos/ for live [N] cycling
+    available_videos = sorted(
+        p.replace("\\", "/") for p in glob.glob("road_camera_videos/*.mp4")
+    )
+    if isinstance(road_video_path, str) and road_video_path.replace("\\", "/") not in available_videos and os.path.exists(road_video_path):
+        available_videos.append(road_video_path.replace("\\", "/"))
+
     # Use multiprocessing Queues to pass frames between separate processes
     driver_queue = mp.Queue(maxsize=1)
     road_queue = mp.Queue(maxsize=1)
@@ -19,14 +50,12 @@ def main():
     shared_state["running"] = True
     shared_state["draw_mode"] = 0
     shared_state["recalibrate"] = False
+    shared_state["road_video_source"] = road_video_path
     shared_state["driver_telemetry"] = {}
     shared_state["road_telemetry"] = {}
 
-    # Define the video file to use for testing the road monitor
-    road_video_path = "road_camera_videos/test_video_2.mp4"
-
     # Spawn independent Python worker processes (bypassing the GIL)
-    p1 = mp.Process(target=run_driver_monitor, args=(driver_queue, shared_state, 0), daemon=True)
+    p1 = mp.Process(target=run_driver_monitor, args=(driver_queue, shared_state, driver_source), daemon=True)
     p2 = mp.Process(target=run_road_monitor, args=(road_queue, shared_state, road_video_path), daemon=True)
 
     p1.start()
@@ -43,6 +72,7 @@ def main():
     print("  Controls:")
     print("    [Q] Quit Application")
     print("    [V] Toggle Layout (Split 62/38 -> Split 50/50 -> PiP Inset)")
+    print("    [N] Cycle Forward Road Test Video")
     print("    [C] Recalibrate Driver Neutral Baseline")
     print("    [P] Cycle Facial Mesh Rendering Mode")
     print("    [M] Toggle Audio Alerts (Mute / Unmute)")
@@ -106,6 +136,13 @@ def main():
             view_mode = (view_mode + 1) % 3
             mode_names = ["Split Screen 62/38", "Split Screen Balanced 50/50", "Picture-in-Picture"]
             print(f"Switched layout to: {mode_names[view_mode]}")
+        elif key == ord('n'):
+            if len(available_videos) > 1:
+                curr = str(shared_state.get("road_video_source", "")).replace("\\", "/")
+                idx = (available_videos.index(curr) + 1) % len(available_videos) if curr in available_videos else 0
+                next_vid = available_videos[idx]
+                shared_state["road_video_source"] = next_vid
+                print(f"Switched road video stream to: {next_vid}")
         elif key == ord('p'):
             shared_state["draw_mode"] = (shared_state.get("draw_mode", 0) + 1) % 3
             print(f"Landmark draw mode: {shared_state['draw_mode']}")

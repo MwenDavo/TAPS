@@ -48,6 +48,7 @@ Both camera streams are integrated into a single high-definition cockpit dashboa
 | Key | Action |
 |:---:|:---|
 | **`v`** | Cycle dashboard layout (Split 62/38 ➔ Split 50/50 ➔ Picture-in-Picture) |
+| **`n`** | Cycle forward road test video in real time (`test_video_1.mp4` ➔ `test_video_2.mp4`) |
 | **`c`** | Trigger instant neutral baseline auto-recalibration for driver gaze/EAR |
 | **`p`** | Cycle facial landmark mesh rendering (Full Mesh ➔ Key Contours ➔ Off) |
 | **`m`** | Toggle emergency audio chimes (Mute / Unmute) |
@@ -58,7 +59,7 @@ Both camera streams are integrated into a single high-definition cockpit dashboa
 ## 🚀 Getting Started
 
 ### Prerequisites
-- Python 3.10+
+- Python 3.11 – 3.12
 - `uv` installed (`pip install uv` or via official installer)
 - A webcam (for in-cabin driver monitoring)
 
@@ -77,4 +78,7 @@ uv sync
 ```bash
 uv run main.py
 ```
-*(To adjust the road camera test video, edit `road_video_path` in `main.py`).*
+Optional CLI arguments:
+```bash
+uv run main.py --road-video road_camera_videos/test_video_1.mp4 --driver-cam 0
+```

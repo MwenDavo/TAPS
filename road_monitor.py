@@ -196,15 +196,21 @@ def get_best_model_and_device():
     return YOLO("yolo11n.pt"), "cpu", "yolo11n.pt (PyTorch CPU)"
 
 
+def _open_road_capture(video_source):
+    capture = cv2.VideoCapture(video_source)
+    if isinstance(video_source, str) and (not capture.isOpened() or not capture.grab()):
+        capture.release()
+        capture = cv2.VideoCapture(video_source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_NONE])
+    return capture
+
+
 def run_road_monitor(output_queue, shared_state, video_source="road_camera_videos/test_video.mp4"):
     """Worker function for Road Monitoring with ByteTrack, Hybrid Distance, TTC, and Cut-In Prediction."""
     model, target_device, model_desc = get_best_model_and_device()
     print(f"\n[Road Monitor] Initialized: {model_desc}")
 
-    capture = cv2.VideoCapture(video_source)
-    if isinstance(video_source, str) and (not capture.isOpened() or not capture.grab()):
-        capture.release()
-        capture = cv2.VideoCapture(video_source, cv2.CAP_FFMPEG, [cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_NONE])
+    current_source = video_source
+    capture = _open_road_capture(current_source)
 
     filter_class_ids = list(TARGET_CLASSES.keys())
 
@@ -241,6 +247,27 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
 
     while shared_state.get("running", True):
         loop_start = time.perf_counter()
+
+        # Check if user requested hot-swapping the road video source via [N] key
+        requested_source = shared_state.get("road_video_source", current_source)
+        if requested_source != current_source:
+            capture.release()
+            current_source = requested_source
+            capture = _open_road_capture(current_source)
+            raw_fps = capture.get(cv2.CAP_PROP_FPS)
+            target_fps = raw_fps if (raw_fps and 1.0 <= raw_fps <= 120.0) else 30.0
+            frame_interval = 1.0 / target_fps
+            track_history.clear()
+            cached_visual_objects.clear()
+            prev_road_gray = None
+            smoothed_ego_flow = 0.0
+            frame_count = 1  # Force next frame to be a full detection frame
+            if getattr(model, "predictor", None) is not None and getattr(model.predictor, "trackers", None):
+                try:
+                    model.predictor.trackers[0].reset()
+                except Exception:
+                    pass
+
         ret, frame = capture.read()
 
         if not ret:
