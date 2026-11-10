@@ -68,14 +68,14 @@ EGO_GRID_POINTS = np.array([
 def get_ego_lane_polygon(frame_w, frame_h):
     """
     Returns a perspective trapezoid representing the ego driving lane.
-    Calibrated to standard forward dashcam perspective so oncoming or adjacent parked lanes are excluded.
+    Calibrated to standard forward dashcam perspective so oncoming lanes across the median are excluded.
     """
-    top_y = int(frame_h * 0.50)
+    top_y = int(frame_h * 0.52)
     bottom_y = int(frame_h * 0.96)
-    top_left_x = int(frame_w * 0.44)
+    top_left_x = int(frame_w * 0.45)
     top_right_x = int(frame_w * 0.56)
-    bottom_left_x = int(frame_w * 0.22)
-    bottom_right_x = int(frame_w * 0.78)
+    bottom_left_x = int(frame_w * 0.28)
+    bottom_right_x = int(frame_w * 0.76)
 
     return np.array([
         [bottom_left_x, bottom_y],
@@ -219,12 +219,13 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
 
     filter_class_ids = list(TARGET_CLASSES.keys())
 
-    # Track history per track_id with EMA-smoothed bounding box coordinates & hazard hysteresis counters
+    # Track history per track_id with decoupled center + size EMA smoothing & hazard hysteresis
     track_history = {}
-    EMA_ALPHA_BOX = 0.45    # Temporal smoothing for bounding box coordinates (eliminates corner jitter)
-    EMA_ALPHA_DIST = 0.25   # Temporal smoothing for monocular distance estimation
-    EMA_ALPHA_SPEED = 0.22  # Temporal smoothing for longitudinal closing speed
-    EMA_ALPHA_VEL = 0.25    # Temporal smoothing for 2D lateral velocity
+    EMA_ALPHA_POS = 0.45    # Smoothing for box center (cx, cy) — responsive to motion
+    EMA_ALPHA_SIZE = 0.20   # Strong smoothing for box dimensions (w, h) — prevents size breathing/jitter
+    EMA_ALPHA_DIST = 0.22   # Temporal smoothing for monocular distance estimation
+    EMA_ALPHA_SPEED = 0.20  # Temporal smoothing for longitudinal closing speed
+    EMA_ALPHA_VEL = 0.22    # Temporal smoothing for 2D lateral velocity
     PREDICTION_HORIZON_S = 1.0  # Look-ahead time in seconds for lateral cut-in / pedestrian crossing
 
     # Global alert hold counters (hysteresis) so warnings don't flicker on/off between frames
@@ -296,6 +297,11 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                 time.sleep(0.05)
                 continue
 
+        # Downscale >720p frames up front so YOLO preprocessing, optical flow, drawing, and IPC
+        # all operate at a fast 1280x720 budget (~12ms total loop time for locked 30 FPS)
+        if frame.shape[1] > 1280:
+            frame = cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_LINEAR)
+
         now = time.perf_counter()
         dt = max(1e-3, now - prev_frame_time)
         prev_frame_time = now
@@ -344,8 +350,8 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
             or driver_tel.get("is_drowsy", False)
             or driver_tel.get("face_missing", False)
         )
-        ttc_threshold = 3.5 if driver_inattentive else 2.5
-        collision_dist_threshold = 35.0 if driver_inattentive else 26.0
+        ttc_threshold = 3.2 if driver_inattentive else 2.4
+        collision_dist_threshold = 28.0 if driver_inattentive else 20.0
 
         # Build and draw perspective ego-lane trapezoid (ROI-bounded alpha blending)
         lane_poly = get_ego_lane_polygon(frame_w, frame_h)
@@ -372,7 +378,7 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                 frame,
                 classes=filter_class_ids,
                 imgsz=infer_imgsz,
-                conf=0.35,
+                conf=0.40,
                 iou=0.5,
                 persist=True,
                 tracker="bytetrack.yaml",
@@ -400,8 +406,12 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
 
                         track_id = int(box.id[0]) if box.id is not None else None
                         raw_x1, raw_y1, raw_x2, raw_y2 = map(float, box.xyxy[0])
+                        raw_cx = (raw_x1 + raw_x2) * 0.5
+                        raw_cy = (raw_y1 + raw_y2) * 0.5
+                        raw_w = max(1.0, raw_x2 - raw_x1)
+                        raw_h = max(1.0, raw_y2 - raw_y1)
 
-                        # Temporal smoothing (EMA) for bounding box coordinates, distance, TTC, and 2D velocity
+                        # Decoupled EMA smoothing: fast center tracking + steady width/height smoothing
                         ttc = None
                         closing_speed = 0.0
                         closing_frames = 0
@@ -415,11 +425,13 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                                 prev = track_history[track_id]
                                 track_dt = max(1e-3, now - prev["time"])
 
-                                # Smooth bounding box corners to eliminate frame-to-frame jitter
-                                sx1 = EMA_ALPHA_BOX * raw_x1 + (1.0 - EMA_ALPHA_BOX) * prev["x1"]
-                                sy1 = EMA_ALPHA_BOX * raw_y1 + (1.0 - EMA_ALPHA_BOX) * prev["y1"]
-                                sx2 = EMA_ALPHA_BOX * raw_x2 + (1.0 - EMA_ALPHA_BOX) * prev["x2"]
-                                sy2 = EMA_ALPHA_BOX * raw_y2 + (1.0 - EMA_ALPHA_BOX) * prev["y2"]
+                                scx = EMA_ALPHA_POS * raw_cx + (1.0 - EMA_ALPHA_POS) * prev["scx"]
+                                scy = EMA_ALPHA_POS * raw_cy + (1.0 - EMA_ALPHA_POS) * prev["scy"]
+                                sw = EMA_ALPHA_SIZE * raw_w + (1.0 - EMA_ALPHA_SIZE) * prev["sw"]
+                                sh = EMA_ALPHA_SIZE * raw_h + (1.0 - EMA_ALPHA_SIZE) * prev["sh"]
+
+                                sx1, sy1 = scx - sw * 0.5, scy - sh * 0.5
+                                sx2, sy2 = scx + sw * 0.5, scy + sh * 0.5
 
                                 raw_distance_m = estimate_hybrid_distance(
                                     cls_id, sx1, sy1, sx2, sy2, frame_w, frame_h, focal_length
@@ -429,11 +441,11 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                                     + (1.0 - EMA_ALPHA_DIST) * prev["dist"]
                                 )
 
-                                bottom_cx = (sx1 + sx2) / 2.0
+                                bottom_cx = scx
                                 bottom_cy = sy2
 
                                 d_diff = prev["dist"] - distance_m
-                                inst_speed = np.clip(d_diff / track_dt, -25.0, 35.0)
+                                inst_speed = float(np.clip(d_diff / track_dt, -25.0, 35.0))
                                 closing_speed = (
                                     EMA_ALPHA_SPEED * inst_speed
                                     + (1.0 - EMA_ALPHA_SPEED) * prev["speed"]
@@ -457,18 +469,20 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                                 hazard_frames = prev.get("hazard_frames", 0)
                                 cutin_frames = prev.get("cutin_frames", 0)
                             else:
+                                scx, scy, sw, sh = raw_cx, raw_cy, raw_w, raw_h
                                 sx1, sy1, sx2, sy2 = raw_x1, raw_y1, raw_x2, raw_y2
                                 distance_m = estimate_hybrid_distance(
                                     cls_id, sx1, sy1, sx2, sy2, frame_w, frame_h, focal_length
                                 )
-                                bottom_cx = (sx1 + sx2) / 2.0
+                                bottom_cx = scx
                                 bottom_cy = sy2
                         else:
+                            scx, scy, sw, sh = raw_cx, raw_cy, raw_w, raw_h
                             sx1, sy1, sx2, sy2 = raw_x1, raw_y1, raw_x2, raw_y2
                             distance_m = estimate_hybrid_distance(
                                 cls_id, sx1, sy1, sx2, sy2, frame_w, frame_h, focal_length
                             )
-                            bottom_cx = (sx1 + sx2) / 2.0
+                            bottom_cx = scx
                             bottom_cy = sy2
 
                         x1, y1, x2, y2 = int(round(sx1)), int(round(sy1)), int(round(sx2)), int(round(sy2))
@@ -476,24 +490,33 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                         box_h = max(1, y2 - y1)
                         box_area = box_w * box_h
 
-                        in_path = is_point_in_polygon((bottom_cx, bottom_cy), lane_poly)
+                        # Resolution-invariant lateral velocity (fraction of frame width per second)
+                        norm_vx = vx / max(1.0, float(frame_w))
+
+                        # Reject oncoming traffic on the left opposing lane (moving rapidly outward to the left edge)
+                        is_oncoming_left = (bottom_cx < frame_w * 0.42) and (norm_vx < -0.025)
+
+                        # Require bottom center to be inside ego polygon AND not oncoming opposing traffic
+                        in_path = (
+                            not is_oncoming_left
+                            and is_point_in_polygon((bottom_cx, bottom_cy), lane_poly)
+                        )
                         pred_cx = bottom_cx + vx * PREDICTION_HORIZON_S
                         pred_cy = bottom_cy + vy * PREDICTION_HORIZON_S
 
-                        # Resolution-invariant lateral velocity thresholds (relative to frame width per second)
-                        norm_vx = abs(vx) / max(1.0, float(frame_w))
                         moving_towards_center = abs(pred_cx - lane_center_x) < abs(bottom_cx - lane_center_x)
                         instant_cut_in = (
                             not in_path
+                            and not is_oncoming_left
                             and cls_id in COLLISION_HAZARD_CLASSES
-                            and norm_vx > 0.032
+                            and abs(norm_vx) > 0.035
                             and moving_towards_center
-                            and (ego_is_moving or norm_vx > 0.050)
+                            and (ego_is_moving or abs(norm_vx) > 0.055)
                             and is_point_in_polygon((pred_cx, pred_cy), lane_poly)
                             and distance_m < 18.0
                         )
 
-                        # Debounce cut-in state per track (require 3 consecutive frames to trigger, hold nicely)
+                        # Debounce cut-in state per track
                         if instant_cut_in:
                             cutin_frames = min(10, cutin_frames + 2)
                         else:
@@ -523,12 +546,12 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                             ttc is not None
                             and ttc < ttc_threshold
                             and distance_m < collision_dist_threshold
-                            and closing_speed > 1.5
-                            and closing_frames >= 4
-                            and (ego_is_moving or closing_speed > 2.5)
+                            and closing_speed > 1.8
+                            and closing_frames >= 5
+                            and (ego_is_moving or closing_speed > 3.0)
                         )
 
-                        is_creep_hazard = ego_is_moving and (distance_m < 2.8 or (depth_ratio > 0.16 and closing_speed > 0.6))
+                        is_creep_hazard = ego_is_moving and (distance_m < 2.8 or (depth_ratio > 0.18 and closing_speed > 0.8))
 
                         instant_collision_hazard = (
                             cls_id in COLLISION_HAZARD_CLASSES
@@ -536,7 +559,7 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                             and (is_ttc_hazard or is_creep_hazard)
                         )
 
-                        # Debounce collision hazard state per track to prevent 1-frame flickers
+                        # Debounce collision hazard state per track to prevent flickers
                         if instant_collision_hazard:
                             hazard_frames = min(12, hazard_frames + 2)
                         else:
@@ -545,7 +568,7 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
 
                         if track_id is not None:
                             track_history[track_id] = {
-                                "x1": sx1, "y1": sy1, "x2": sx2, "y2": sy2,
+                                "scx": scx, "scy": scy, "sw": sw, "sh": sh,
                                 "dist": distance_m,
                                 "speed": closing_speed,
                                 "closing_frames": closing_frames,
