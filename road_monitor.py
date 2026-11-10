@@ -332,6 +332,7 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
             closest_ttc = float('inf')
             new_visual_objects = []
 
+            # Update ByteTrack's internal Kalman filter on skipped frames if already initialized
             for r in results:
                 if r.boxes:
                     for box in r.boxes:
@@ -407,25 +408,29 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
                         else:
                             distance_m = raw_distance_m
 
-                        if distance_m < closest_distance:
-                            closest_distance = distance_m
-                        if ttc is not None and ttc < closest_ttc:
-                            closest_ttc = ttc
-
                         in_path = is_point_in_polygon((bottom_cx, bottom_cy), lane_poly)
                         pred_cx = bottom_cx + vx * PREDICTION_HORIZON_S
                         pred_cy = bottom_cy + vy * PREDICTION_HORIZON_S
 
+                        # Resolution-invariant lateral velocity thresholds (relative to frame width per second)
+                        norm_vx = abs(vx) / max(1.0, float(frame_w))
                         moving_towards_center = abs(pred_cx - lane_center_x) < abs(bottom_cx - lane_center_x)
                         will_enter_path = (
                             not in_path
                             and cls_id in COLLISION_HAZARD_CLASSES
-                            and abs(vx) > 35.0
+                            and norm_vx > 0.028
                             and moving_towards_center
-                            and (ego_is_moving or abs(vx) > 55.0)
+                            and (ego_is_moving or norm_vx > 0.045)
                             and is_point_in_polygon((pred_cx, pred_cy), lane_poly)
                             and distance_m < 18.0
                         )
+
+                        # Only track closest lead distance and TTC for hazard objects in or entering ego path
+                        if cls_id in COLLISION_HAZARD_CLASSES and (in_path or will_enter_path):
+                            if distance_m < closest_distance:
+                                closest_distance = distance_m
+                            if ttc is not None and ttc < closest_ttc:
+                                closest_ttc = ttc
 
                         depth_ratio = box_area / frame_area
 
@@ -509,6 +514,16 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
 
         else:
             # 2. Predictive Interpolation Pass (0 ms neural network cost)
+            # Advance ByteTrack's internal Kalman states so next detection frame matches predicted trajectories
+            if getattr(model, "predictor", None) is not None and getattr(model.predictor, "trackers", None):
+                try:
+                    tracker = model.predictor.trackers[0]
+                    active_stracks = [t for t in tracker.tracked_stracks if t.is_activated]
+                    if active_stracks:
+                        tracker.strack_pool.multi_predict(active_stracks)
+                except Exception:
+                    pass
+
             active_ids = cached_active_ids
             collision_warning = cached_collision_warning
             cut_in_warning = cached_cut_in_warning
