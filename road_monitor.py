@@ -116,31 +116,43 @@ def estimate_hybrid_distance(cls_id, x1, y1, x2, y2, frame_w, frame_h, focal_len
 
 def classify_traffic_light_color(frame, x1, y1, x2, y2):
     """
-    Analyzes the HSV color space of a traffic light bounding box to detect Red, Yellow, or Green state.
+    Analyzes the HSV color space and vertical zone geometry of a traffic light bounding box
+    to detect Red (top), Yellow (middle), or Green (bottom) state while rejecting housing/background noise.
     """
     roi = frame[max(0, y1):max(1, y2), max(0, x1):max(1, x2)]
     if roi.size == 0 or roi.shape[0] < 6 or roi.shape[1] < 4:
         return None
 
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    red_mask1 = cv2.inRange(hsv, (0, 120, 150), (10, 255, 255))
-    red_mask2 = cv2.inRange(hsv, (165, 120, 150), (180, 255, 255))
-    red_pixels = cv2.countNonZero(red_mask1 | red_mask2)
+    rh, rw = roi.shape[:2]
+    # Crop 18% horizontal and 8% vertical margins to exclude yellow housing borders and background foliage
+    pad_x = int(rw * 0.18)
+    pad_y = int(rh * 0.08)
+    inner = roi[pad_y:max(pad_y + 1, rh - pad_y), pad_x:max(pad_x + 1, rw - pad_x)]
+    if inner.size == 0 or inner.shape[0] < 3 or inner.shape[1] < 2:
+        inner = roi
 
-    yellow_mask = cv2.inRange(hsv, (15, 120, 150), (35, 255, 255))
-    yellow_pixels = cv2.countNonZero(yellow_mask)
+    ih, iw = inner.shape[:2]
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
 
+    red_mask = cv2.inRange(hsv, (0, 120, 150), (10, 255, 255)) | cv2.inRange(hsv, (165, 120, 150), (180, 255, 255))
+    yellow_mask = cv2.inRange(hsv, (15, 120, 160), (35, 255, 255))
     green_mask = cv2.inRange(hsv, (40, 100, 140), (95, 255, 255))
-    green_pixels = cv2.countNonZero(green_mask)
 
-    max_pixels = max(red_pixels, yellow_pixels, green_pixels)
-    min_threshold = max(3, int(roi.shape[0] * roi.shape[1] * 0.03))
-    if max_pixels < min_threshold:
+    # Weight activations by standard vertical traffic light zones (top=Red, mid=Yellow, bottom=Green)
+    t1 = max(1, ih // 3)
+    t2 = max(t1 + 1, (2 * ih) // 3)
+    red_score = cv2.countNonZero(red_mask[:t2, :]) * 1.25 + cv2.countNonZero(red_mask[t2:, :]) * 0.4
+    yellow_score = cv2.countNonZero(yellow_mask[max(0, ih // 5):min(ih, (4 * ih) // 5), :]) * 1.15
+    green_score = cv2.countNonZero(green_mask[t1:, :]) * 1.25 + cv2.countNonZero(green_mask[:t1, :]) * 0.4
+
+    max_score = max(red_score, yellow_score, green_score)
+    min_threshold = max(3.0, float(ih * iw) * 0.035)
+    if max_score < min_threshold:
         return None
 
-    if max_pixels == red_pixels:
+    if max_score == red_score:
         return "RED"
-    elif max_pixels == yellow_pixels:
+    elif max_score == yellow_score:
         return "YLW"
     return "GRN"
 
@@ -253,13 +265,15 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
         # -------------------------------------------------------------
         # 1. Host Vehicle Ego-Motion Estimation (Visual Odometry)
         # -------------------------------------------------------------
-        # Sample road asphalt texture passing under hood corners to detect if ego car is moving
+        # Sample symmetric road asphalt patches (left & right lower road edges) and use median
+        # optical flow so passing vehicles on one side do not trigger false ego-motion when stopped.
         roi_y1 = int(frame_h * 0.85)
         roi_y2 = int(frame_h * 0.98)
-        roi_x1 = int(frame_w * 0.05)
-        roi_x2 = int(frame_w * 0.25)
-        road_patch = frame[roi_y1:roi_y2, roi_x1:roi_x2]
-        road_gray_small = cv2.resize(cv2.cvtColor(road_patch, cv2.COLOR_BGR2GRAY), (100, 60))
+        left_patch = frame[roi_y1:roi_y2, int(frame_w * 0.05):int(frame_w * 0.23)]
+        right_patch = frame[roi_y1:roi_y2, int(frame_w * 0.77):int(frame_w * 0.95)]
+        left_gray = cv2.resize(cv2.cvtColor(left_patch, cv2.COLOR_BGR2GRAY), (50, 60))
+        right_gray = cv2.resize(cv2.cvtColor(right_patch, cv2.COLOR_BGR2GRAY), (50, 60))
+        road_gray_small = np.hstack((left_gray, right_gray))
 
         if prev_road_gray is not None:
             next_pts, status, _ = cv2.calcOpticalFlowPyrLK(
@@ -270,7 +284,7 @@ def run_road_monitor(output_queue, shared_state, video_source="road_camera_video
             good_next = next_pts[status == 1]
             good_orig = EGO_GRID_POINTS[status == 1]
             if len(good_next) >= 4:
-                flow_mag = float(np.mean(np.hypot(good_next[:, 0] - good_orig[:, 0], good_next[:, 1] - good_orig[:, 1])))
+                flow_mag = float(np.median(np.hypot(good_next[:, 0] - good_orig[:, 0], good_next[:, 1] - good_orig[:, 1])))
                 smoothed_ego_flow = 0.7 * smoothed_ego_flow + 0.3 * flow_mag
             else:
                 smoothed_ego_flow = 0.7 * smoothed_ego_flow
