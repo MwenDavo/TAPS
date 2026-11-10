@@ -55,6 +55,7 @@ def main():
 
     prev_loop_time = time.perf_counter()
     ui_fps = 0.0
+    target_ui_interval = 1.0 / 60.0  # Cap UI compositor loop to 60 FPS to avoid excessive IPC polling
 
     # Main UI Dashboard Compositor Loop
     while True:
@@ -115,6 +116,20 @@ def main():
             audio_enabled = not audio_enabled
             state_str = "ENABLED" if audio_enabled else "MUTED"
             print(f"Audio alerts: {state_str}")
+
+        # Pace UI compositor loop to 60 FPS
+        elapsed = time.perf_counter() - loop_start
+        sleep_time = target_ui_interval - elapsed
+        if sleep_time > 0:
+            time.sleep(sleep_time)
+
+    # Drain any remaining items from queues so child QueueFeederThreads do not block on join()
+    for q in (driver_queue, road_queue):
+        try:
+            while True:
+                q.get_nowait()
+        except queue.Empty:
+            pass
 
     # Graceful shutdown
     p1.join(timeout=2)
