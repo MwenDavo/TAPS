@@ -13,7 +13,7 @@ STOP_SIGN_CLASS_ID = 11
 class DMSConfig:
     """Configuration parameters for the in-cabin driver monitor."""
 
-    model_asset_path: str = "tasks/face_landmarker.task"
+    model_asset_path: str = "weights/face_landmarker.task"
     num_faces: int = 1
     min_detection_confidence: float = 0.5
     min_presence_confidence: float = 0.5

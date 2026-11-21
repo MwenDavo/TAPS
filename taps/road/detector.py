@@ -5,48 +5,57 @@ from __future__ import annotations
 from pathlib import Path
 from ultralytics import YOLO
 
+WEIGHTS_DIR = Path("weights")
+
 
 class ModelLoader:
     """Selects the available YOLO11 model format and inference device."""
 
     @staticmethod
-    def load_best_model() -> tuple[YOLO, int | str, str]:
+    def load_best_model(
+        weights_dir: Path = WEIGHTS_DIR,
+    ) -> tuple[YOLO, int | str, str]:
+        engine_path = weights_dir / "yolo11n.engine"
+        pt_path = weights_dir / "yolo11n.pt"
+        openvino_path = weights_dir / "yolo11n_openvino_model"
+        onnx_path = weights_dir / "yolo11n.onnx"
+
         try:
             import torch
 
             if torch.cuda.is_available():
-                if Path("yolo11n.engine").exists():
-                    return YOLO("yolo11n.engine"), 0, "yolo11n.engine (TensorRT)"
-                if Path("yolo11n.pt").exists():
+                if engine_path.exists():
+                    return YOLO(str(engine_path)), 0, f"{engine_path.as_posix()} (TensorRT)"
+                if pt_path.exists():
                     device_name = torch.cuda.get_device_name(0)
-                    return YOLO("yolo11n.pt"), 0, f"yolo11n.pt (CUDA: {device_name})"
+                    return YOLO(str(pt_path)), 0, f"{pt_path.as_posix()} (CUDA: {device_name})"
         except (ImportError, RuntimeError, OSError):
             pass
 
-        if Path("yolo11n_openvino_model").exists():
+        if openvino_path.exists():
             try:
                 import openvino as ov
 
                 core = ov.Core()
                 if "GPU" in core.available_devices:
                     return (
-                        YOLO("yolo11n_openvino_model", task="detect"),
+                        YOLO(str(openvino_path), task="detect"),
                         "intel:gpu",
-                        "yolo11n_openvino_model (Intel Iris Xe GPU)",
+                        f"{openvino_path.as_posix()} (Intel Iris Xe GPU)",
                     )
                 return (
-                    YOLO("yolo11n_openvino_model", task="detect"),
+                    YOLO(str(openvino_path), task="detect"),
                     "intel:cpu",
-                    "yolo11n_openvino_model (OpenVINO CPU)",
+                    f"{openvino_path.as_posix()} (OpenVINO CPU)",
                 )
             except (ImportError, RuntimeError, OSError):
                 return (
-                    YOLO("yolo11n_openvino_model", task="detect"),
+                    YOLO(str(openvino_path), task="detect"),
                     "intel:cpu",
-                    "yolo11n_openvino_model (OpenVINO CPU)",
+                    f"{openvino_path.as_posix()} (OpenVINO CPU)",
                 )
 
-        if Path("yolo11n.onnx").exists():
-            return YOLO("yolo11n.onnx"), "cpu", "yolo11n.onnx (ONNXRuntime CPU)"
+        if onnx_path.exists():
+            return YOLO(str(onnx_path)), "cpu", f"{onnx_path.as_posix()} (ONNXRuntime CPU)"
 
-        return YOLO("yolo11n.pt"), "cpu", "yolo11n.pt (PyTorch CPU)"
+        return YOLO(str(pt_path)), "cpu", f"{pt_path.as_posix()} (PyTorch CPU)"

@@ -18,29 +18,31 @@ Each camera pipeline runs in an independent OS process via `multiprocessing` to 
 TAPS/
 ├── main.py                      # Application entry point
 ├── pyproject.toml               # Project metadata and dependencies
-└── taps/                        # Core package
-    ├── __init__.py
-    ├── __main__.py              # Module execution (`python -m taps`)
-    ├── app.py                   # TAPSApplication: process lifecycle and UI loop
-    ├── config/
-    │   └── settings.py          # DMSConfig, RoadConfig, DashboardConfig
-    ├── models/
-    │   └── telemetry.py         # Telemetry dataclasses and enums
-    ├── driver/
-    │   ├── geometry.py          # FacialGeometryAnalyzer: EAR, MAR, gaze, head pose
-    │   ├── calibration.py       # DriverCalibrator: neutral baseline estimation
-    │   └── monitor.py           # DriverMonitor: in-cabin worker process
-    ├── road/
-    │   ├── detector.py          # ModelLoader: hardware backend discovery
-    │   ├── odometry.py          # VisualOdometry: Lucas-Kanade ego-motion
-    │   ├── geometry.py          # RoadGeometry: lane polygon, distance, traffic lights
-    │   ├── tracker.py           # HazardTracker: kinematics, TTC, cut-in prediction
-    │   └── monitor.py           # RoadMonitor: forward perception worker process
-    ├── fusion/
-    │   └── evaluator.py         # ThreatFusionEvaluator: cross-camera threat matrix
-    └── ui/
-        ├── audio.py             # AudioAlertService: debounced audio alerts
-        └── dashboard.py         # DashboardRenderer: OpenCV HUD compositor
+├── weights/                     # YOLO11 and MediaPipe model weights
+├── taps/                        # Core package
+│   ├── __init__.py
+│   ├── __main__.py              # Module execution (`python -m taps`)
+│   ├── app.py                   # TAPSApplication: process lifecycle and UI loop
+│   ├── config/
+│   │   └── settings.py          # DMSConfig, RoadConfig, DashboardConfig
+│   ├── models/
+│   │   └── telemetry.py         # Telemetry dataclasses and enums
+│   ├── driver/
+│   │   ├── geometry.py          # FacialGeometryAnalyzer: EAR, MAR, gaze, head pose
+│   │   ├── calibration.py       # DriverCalibrator: neutral baseline estimation
+│   │   └── monitor.py           # DriverMonitor: in-cabin worker process
+│   ├── road/
+│   │   ├── detector.py          # ModelLoader: hardware backend discovery
+│   │   ├── odometry.py          # VisualOdometry: Lucas-Kanade ego-motion
+│   │   ├── geometry.py          # RoadGeometry: lane polygon, distance, traffic lights
+│   │   ├── tracker.py           # HazardTracker: kinematics, TTC, cut-in prediction
+│   │   └── monitor.py           # RoadMonitor: forward perception worker process
+│   ├── fusion/
+│   │   └── evaluator.py         # ThreatFusionEvaluator: cross-camera threat matrix
+│   └── ui/
+│       ├── audio.py             # AudioAlertService: debounced audio alerts
+│       └── dashboard.py         # DashboardRenderer: OpenCV HUD compositor
+└── tests/                       # Unit test suite
 ```
 
 ## Subsystems
@@ -103,3 +105,9 @@ Custom video or camera sources:
 ```bash
 uv run main.py --road-video road_camera_videos/test_video_1.mp4 --driver-cam 0
 ```
+
+### Running Tests
+```bash
+uv run python -m unittest discover -s tests -v
+```
+
