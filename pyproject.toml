@@ -1,9 +1,13 @@
-﻿[project]
+[project]
 name = "taps"
 version = "0.1.0"
+description = "Dual-camera ADAS combining in-cabin driver monitoring and forward road perception"
+readme = "README.md"
+authors = [
+    { name = "David Gillig", email = "davidgillig9@gmail.com" },
+]
 requires-python = ">=3.11, <3.13"
 dependencies = [
-    "huggingface-hub",
     "lap>=0.5.13",
     "mediapipe>=0.10.0",
     "numpy",
@@ -15,15 +19,14 @@ dependencies = [
     "torch",
     "torchvision",
     "ultralytics",
-    "yt-dlp",
 ]
 
 [tool.uv.sources]
 torch = [
-  { index = "pytorch-cu124", marker = "sys_platform == 'win32'" },
+    { index = "pytorch-cu124", marker = "sys_platform == 'win32'" },
 ]
 torchvision = [
-  { index = "pytorch-cu124", marker = "sys_platform == 'win32'" },
+    { index = "pytorch-cu124", marker = "sys_platform == 'win32'" },
 ]
 
 [[tool.uv.index]]

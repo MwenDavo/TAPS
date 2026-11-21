@@ -1,84 +1,105 @@
 # TAPS: Traffic Accident Prevention System
-TAPS is a real-time, Python-based Proof of Concept (PoC) for an Advanced Driver Assistance System (ADAS). It features intelligent cross-camera sensor fusion combining an in-cabin Driver Monitoring System (DMS) with a forward-facing Road Perception System to detect and prevent road traffic accidents.
 
-## ⚙️ Architecture & Technology Stack
-TAPS runs completely independent concurrent processes (bypassing the Python GIL) to deliver real-time multi-stream inference on consumer hardware.
+TAPS is a real-time Advanced Driver Assistance System (ADAS) prototype written in Python. It combines an in-cabin Driver Monitoring System (DMS) with a forward-facing Road Perception System using cross-camera sensor fusion to detect collision hazards and driver inattention.
 
-### Core Frameworks
-- **Python 3.10+**: Core application logic and asynchronous multiprocessing orchestration.
-- **OpenCV (cv2)**: High-performance frame composition, transformation, and unified UI dashboard rendering.
-- **MediaPipe (Google)**: High-speed CPU Face Landmarker with 478 landmarks for facial geometry, eye closure, head pose, and gaze tracking.
-- **Ultralytics (YOLO11 & ByteTrack)**: Real-time object detection and persistent multi-object tracking for road hazard awareness.
-- **uv**: Next-generation Python package and environment management.
+## Architecture and Stack
 
----
+Each camera pipeline runs in an independent OS process via `multiprocessing` to avoid GIL contention during concurrent neural inference.
 
-## 🚘 Modules & Sensor Fusion
+- **Python 3.11 - 3.12**: Core runtime and process orchestration.
+- **OpenCV (`cv2`)**: Video capture, optical flow odometry, and dashboard rendering.
+- **MediaPipe**: 478-point Face Landmarker for eye closure (EAR), mouth opening (MAR), 3D head pose, and iris gaze projection.
+- **Ultralytics (YOLO11 + ByteTrack)**: Multi-object detection and tracking across CUDA, OpenVINO, and ONNX Runtime backends.
+- **uv**: Dependency and virtual environment management.
 
-### 1. In-Cabin Driver Monitoring System (DMS)
-- **Eye Aspect Ratio (EAR)**: Personalized baseline auto-calibration to detect micro-sleeps and prolonged eye closure (debounced with exponential moving average).
-- **Mouth Aspect Ratio (MAR)**: Inner-lip tracking for yawn detection and driver fatigue tracking.
-- **Head Pose & 3D Gaze Tracking**: Estimates Pitch, Yaw, Roll, and iris gaze angles to detect when the driver's focus deviates from the roadway.
-- **Absence / Occlusion Detection**: Immediate alerting when driver face is not visible.
+### Package Structure
 
-### 2. Forward Road Perception System
-- **Deep Tracking (ByteTrack)**: Persistent identification and tracking of vehicles, cyclists, pedestrians, traffic lights, and stop signs.
-- **Lane Trajectory & Hybrid Monocular Distance Estimation**: Calculates monocular distances (meters) and dynamic Time-To-Collision (TTC).
-- **Predictive Cut-In & Crossing**: Projects 2D trajectory velocities to anticipate vehicles or pedestrians cutting into the host vehicle's lane.
-- **Traffic Infrastructure Awareness**: Real-time HSV state classification of traffic lights (Red/Yellow/Green) and stop signs.
+```text
+TAPS/
+├── main.py                      # Application entry point
+├── pyproject.toml               # Project metadata and dependencies
+└── taps/                        # Core package
+    ├── __init__.py
+    ├── __main__.py              # Module execution (`python -m taps`)
+    ├── app.py                   # TAPSApplication: process lifecycle and UI loop
+    ├── config/
+    │   └── settings.py          # DMSConfig, RoadConfig, DashboardConfig
+    ├── models/
+    │   └── telemetry.py         # Telemetry dataclasses and enums
+    ├── driver/
+    │   ├── geometry.py          # FacialGeometryAnalyzer: EAR, MAR, gaze, head pose
+    │   ├── calibration.py       # DriverCalibrator: neutral baseline estimation
+    │   └── monitor.py           # DriverMonitor: in-cabin worker process
+    ├── road/
+    │   ├── detector.py          # ModelLoader: hardware backend discovery
+    │   ├── odometry.py          # VisualOdometry: Lucas-Kanade ego-motion
+    │   ├── geometry.py          # RoadGeometry: lane polygon, distance, traffic lights
+    │   ├── tracker.py           # HazardTracker: kinematics, TTC, cut-in prediction
+    │   └── monitor.py           # RoadMonitor: forward perception worker process
+    ├── fusion/
+    │   └── evaluator.py         # ThreatFusionEvaluator: cross-camera threat matrix
+    └── ui/
+        ├── audio.py             # AudioAlertService: debounced audio alerts
+        └── dashboard.py         # DashboardRenderer: OpenCV HUD compositor
+```
 
-### 3. Cross-Camera Threat Fusion (ADAS Logic)
-TAPS unifies both camera streams into a coordinated threat matrix:
-- **Level 0 (NORMAL)**: Path clear and driver attentive.
-- **Level 1 (CAUTION)**: Early traffic deceleration or minor driver fatigue signs (e.g., yawning).
-- **Level 2 (WARNING)**: Obstacle closing in our lane OR driver looking away from the road.
-- **Level 3 (CRITICAL EMERGENCY)**: Immediate collision hazard / cut-in while the driver is distracted or eyes are closed. Dynamically boosts braking sensitivity and sounds emergency audio warnings.
+## Subsystems
 
----
+### 1. In-Cabin Driver Monitoring (DMS)
+- **Eye Aspect Ratio (EAR)**: Auto-calibrates against the driver's open-eye baseline to detect prolonged eye closure, smoothed with an exponential moving average (EMA).
+- **Mouth Aspect Ratio (MAR)**: Tracks inner-lip vertical opening to detect yawning.
+- **Head Pose and Gaze**: Extracts 3D Euler angles (Pitch, Yaw, Roll) from the facial transformation matrix and projects iris centers onto anatomical eye axes for roll-invariant gaze tracking.
+- **Occlusion / Absence**: Alerts when no face is detected within the time threshold.
 
-## 🖥️ Unified Safety Dashboard & Controls
+### 2. Forward Road Perception
+- **Object Tracking**: Tracks vehicles, cyclists, pedestrians, traffic lights, and stop signs with ByteTrack.
+- **Ego-Motion Odometry**: Uses sparse Lucas-Kanade optical flow on lower road patches to determine whether the host vehicle is moving or stopped.
+- **Distance and TTC**: Estimates monocular distance using a hybrid pinhole model (height and width) and computes Time-To-Collision (TTC) from longitudinal closing speed.
+- **Cut-In Prediction**: Projects 2D lateral velocities to flag vehicles or pedestrians entering the ego lane trapezoid.
+- **Traffic Infrastructure**: Classifies active traffic light states (Red/Yellow/Green) in HSV space weighted by vertical zone.
 
-Both camera streams are integrated into a single high-definition cockpit dashboard with real-time telemetry:
-- **Dynamic View Layouts**:
-  - `Split 62/38` (Default): Road dominant forward view with in-cabin driver telemetry.
+### 3. Cross-Camera Sensor Fusion
+- **Level 0 (NORMAL)**: Lane clear and driver attentive (or host vehicle stationary).
+- **Level 1 (CAUTION)**: Lead vehicle in range, upcoming traffic control, or early fatigue indicators.
+- **Level 2 (WARNING)**: Active collision/cut-in hazard OR sustained driver distraction/drowsiness.
+- **Level 3 (CRITICAL)**: Active forward collision/cut-in hazard occurring simultaneously with driver inattention. Reduces TTC/distance thresholds and triggers an audio warning.
+
+## Dashboard Controls
+
+- **View Modes**:
+  - `Split 62/38` (Default): Road-dominant view with in-cabin panel.
   - `Split 50/50`: Balanced dual-camera split.
-  - `Picture-in-Picture (PiP)`: Full forward road view with an in-cabin camera inset.
+  - `Picture-in-Picture (PiP)`: Full road view with top-right driver inset.
 
-### Keyboard Shortcuts
 | Key | Action |
 |:---:|:---|
-| **`v`** | Cycle dashboard layout (Split 62/38 ➔ Split 50/50 ➔ Picture-in-Picture) |
-| **`n`** | Cycle forward road test video in real time (`test_video_1.mp4` ➔ `test_video_2.mp4`) |
-| **`c`** | Trigger instant neutral baseline auto-recalibration for driver gaze/EAR |
-| **`p`** | Cycle facial landmark mesh rendering (Full Mesh ➔ Key Contours ➔ Off) |
-| **`m`** | Toggle emergency audio chimes (Mute / Unmute) |
-| **`q`** | Gracefully terminate all processes and exit |
+| `v` | Cycle dashboard layout (`Split 62/38` -> `Split 50/50` -> `PiP`) |
+| `n` | Switch to the next road test video in `road_camera_videos/` |
+| `c` | Recalibrate neutral driver baseline (head pose, gaze, EAR) |
+| `p` | Cycle facial landmark overlay (`Full Mesh` -> `Key Contours` -> `Off`) |
+| `m` | Toggle audio alerts (Mute / Unmute) |
+| `q` | Stop worker processes and exit |
 
----
-
-## 🚀 Getting Started
+## Setup and Usage
 
 ### Prerequisites
-- Python 3.11 – 3.12
-- `uv` installed (`pip install uv` or via official installer)
-- A webcam (for in-cabin driver monitoring)
+- Python 3.11 or 3.12
+- `uv`
+- Webcam (for in-cabin monitoring)
 
 ### Installation
-1. Clone the repository:
 ```bash
-git clone https://github.com/yourusername/TAPS.git
+git clone https://github.com/MwenDavo/TAPS.git
 cd TAPS
-```
-2. Sync dependencies:
-```bash
 uv sync
 ```
 
-### Running the System
+### Running
 ```bash
 uv run main.py
 ```
-Optional CLI arguments:
+
+Custom video or camera sources:
 ```bash
 uv run main.py --road-video road_camera_videos/test_video_1.mp4 --driver-cam 0
 ```
