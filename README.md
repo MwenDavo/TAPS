@@ -103,7 +103,7 @@ uv run main.py
 
 Custom video or camera sources:
 ```bash
-uv run main.py --road-video road_camera_videos/test_video_1.mp4 --driver-cam 0
+uv run main.py --road-video road_camera_videos/scenario_01_sudden_brake_day.mp4 --driver-cam 0
 ```
 
 ### Running Tests

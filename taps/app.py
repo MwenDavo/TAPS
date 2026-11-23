@@ -33,7 +33,7 @@ class TAPSApplication:
     def __init__(
         self,
         driver_source: int | str = 0,
-        road_video_source: int | str = "road_camera_videos/test_video_2.mp4",
+        road_video_source: int | str = "road_camera_videos/scenario_01_sudden_brake_day.mp4",
         dashboard_config: DashboardConfig | None = None,
     ) -> None:
         self._driver_source = driver_source
@@ -231,7 +231,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--road-video",
         type=str,
-        default="road_camera_videos/test_video_2.mp4",
+        default="road_camera_videos/scenario_01_sudden_brake_day.mp4",
         help="Path or camera index for the forward road perception stream",
     )
     parser.add_argument(

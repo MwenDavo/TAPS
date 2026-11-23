@@ -29,7 +29,7 @@ class RoadMonitor:
         self,
         output_queue: mp.Queue,
         shared_state: MutableMapping[str, Any],
-        video_source: int | str = "road_camera_videos/test_video_2.mp4",
+        video_source: int | str = "road_camera_videos/scenario_01_sudden_brake_day.mp4",
         config: RoadConfig | None = None,
     ) -> None:
         self._output_queue = output_queue
@@ -280,7 +280,7 @@ class RoadMonitor:
 def run_road_monitor(
     output_queue: mp.Queue,
     shared_state: MutableMapping[str, Any],
-    video_source: int | str = "road_camera_videos/test_video_2.mp4",
+    video_source: int | str = "road_camera_videos/scenario_01_sudden_brake_day.mp4",
 ) -> None:
     """Process target for the forward road monitor."""
     monitor = RoadMonitor(
