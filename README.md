@@ -18,6 +18,7 @@ Each camera pipeline runs in an independent OS process via `multiprocessing` to 
 TAPS/
 ├── main.py                      # Application entry point
 ├── pyproject.toml               # Project metadata and dependencies
+├── road_camera_videos/          # Curated forward-road ADAS test scenarios
 ├── weights/                     # YOLO11 and MediaPipe model weights
 ├── taps/                        # Core package
 │   ├── __init__.py
