@@ -126,7 +126,9 @@ class RoadMonitor:
         model, target_device, model_desc = ModelLoader.load_best_model()
         print(f"\n[Road Monitor] Initialized: {model_desc}")
 
-        is_gpu_accelerated = (target_device == 0) or (target_device == "intel:gpu")
+        is_gpu_accelerated = ModelLoader.is_hardware_accelerated(
+            target_device, model_desc
+        )
         infer_imgsz = (
             self._config.gpu_infer_imgsz
             if is_gpu_accelerated

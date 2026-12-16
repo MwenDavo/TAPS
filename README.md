@@ -9,7 +9,8 @@ Each camera pipeline runs in an independent OS process via `multiprocessing` to 
 - **Python 3.11 - 3.12**: Core runtime and process orchestration.
 - **OpenCV (`cv2`)**: Video capture, optical flow odometry, and dashboard rendering.
 - **MediaPipe**: 478-point Face Landmarker for eye closure (EAR), mouth opening (MAR), 3D head pose, and iris gaze projection.
-- **Ultralytics (YOLO11 + ByteTrack)**: Multi-object detection and tracking across CUDA, OpenVINO, and ONNX Runtime backends.
+- **Ultralytics (YOLO11 + ByteTrack)**: Multi-object detection and tracking across CUDA/TensorRT, Apple CoreML/MPS, OpenVINO, and ONNX Runtime backends.
+- **sounddevice**: Cross-platform non-blocking audio alerts (Windows, macOS, Linux).
 - **uv**: Dependency and virtual environment management.
 
 ### Package Structure

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import MutableMapping
 import multiprocessing as mp
-from pathlib import Path
+import os
 import queue
+import sys
 import time
+from collections.abc import MutableMapping
+from pathlib import Path
 from typing import Any
+
 import cv2
 import numpy as np
 
@@ -151,6 +154,9 @@ class TAPSApplication:
             args=(road_queue, shared_state, self._road_video_source),
             daemon=True,
         )
+
+        if sys.platform == "darwin":
+            os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
         driver_proc.start()
         road_proc.start()
